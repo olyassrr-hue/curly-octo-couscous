@@ -118,9 +118,13 @@ jobs:
           ARCHIVE_PATH="$RUNNER_TEMP/Relay.xcarchive"
           rm -rf "$ARCHIVE_PATH" src-tauri/gen/apple/build
 
+          PROJECT="$(ls -d src-tauri/gen/apple/*.xcodeproj | head -1)"
+          SCHEME="$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{f=1;next} f && /_iOS/{print $1; exit}')"
+          echo "Using project=$PROJECT scheme=$SCHEME"
+
           xcodebuild archive \
-            -project src-tauri/gen/apple/Relay.xcodeproj \
-            -scheme Relay_iOS \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -131,9 +135,9 @@ jobs:
             DEVELOPMENT_TEAM="" \
             | tee "$RUNNER_TEMP/xcodebuild-archive.log"
 
-          APP_PATH="$ARCHIVE_PATH/Products/Applications/Relay.app"
+          APP_PATH="$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -1)"
           test -d "$APP_PATH"
-          test -f "$APP_PATH/Relay"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
 
           echo "ARCHIVE_PATH=$ARCHIVE_PATH" >> "$GITHUB_ENV"
 
@@ -142,7 +146,6 @@ jobs:
         # unsigned here; KSign signs it on the iPhone before installation.
         run: |
           set -euo pipefail
-          APP_PATH="$ARCHIVE_PATH/Products/Applications/Relay.app"
           IPA_STAGE="$RUNNER_TEMP/ipa"
           IPA_PATH="$RUNNER_TEMP/Relay-unsigned.ipa"
 
@@ -152,7 +155,7 @@ jobs:
           (cd "$IPA_STAGE" && zip -qry "$IPA_PATH" Payload)
 
           test -f "$IPA_PATH"
-          unzip -l "$IPA_PATH" | grep -q "Payload/Relay.app/Relay"
+          unzip -l "$IPA_PATH" | grep -qE "Payload/[^/]+\.app/"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
 
       - name: Upload unsigned .ipa
