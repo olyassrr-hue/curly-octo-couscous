@@ -24,7 +24,7 @@ Manual way (if you do not want to use rejoin.bat):
 Check the joined file (optional):
   certutil -hashfile sm64hd.zip SHA256
   Must be:
-  3f7340f0df3c702c1e4a923122e80ffc426e51af5ab3a37c63103052910288be
+  cdc3a8509ae585b7a90b32160668b4f15e01e997347d57287442092c1029c77f
 
 Note: This repository is private. You must be logged in to GitHub to download
 the files.
