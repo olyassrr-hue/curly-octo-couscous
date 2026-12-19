@@ -125,6 +125,28 @@ jobs:
           XCC
           export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/nosign.xcconfig"
 
+          # `tauri ios build` calls `xcodebuild` by name and asks for automatic
+          # signing. Put a wrapper first on PATH that removes the signing flags
+          # and forces signing off for every build/archive call.
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/xcodebuild" <<'WRAP'
+          #!/bin/bash
+          REAL=/usr/bin/xcodebuild
+          for a in "$@"; do
+            if [ "$a" = "-exportArchive" ]; then exec "$REAL" "$@"; fi
+          done
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              -allowProvisioningUpdates|DEVELOPMENT_TEAM=*) ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec "$REAL" "${args[@]}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual
+          WRAP
+          chmod +x "$RUNNER_TEMP/bin/xcodebuild"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+
           npm run tauri -- ios build --ci --target aarch64 --export-method debugging \
             2>&1 | tee "$RUNNER_TEMP/xcodebuild-archive.log" || true
 
