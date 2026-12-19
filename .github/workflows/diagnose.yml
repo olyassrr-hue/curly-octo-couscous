@@ -29,20 +29,17 @@ jobs:
           mkdir -p /tmp/logs
           { echo "node $(node -v) npm $(npm -v)"; rustc --version; cargo --version; } > /tmp/logs/linux-versions.txt 2>&1
           npm ci > /tmp/logs/linux-npm-ci.txt 2>&1 || true
-          npm run build > /tmp/logs/linux-frontend-build.txt 2>&1 || true
-          cargo check -p relay-core > /tmp/logs/linux-cargo-core.txt 2>&1 || true
-          cargo check -p relay-app > /tmp/logs/linux-cargo-app.txt 2>&1 || true
+          npm run tauri -- build --no-bundle > /tmp/logs/linux-tauri-build.txt 2>&1 || true
       - name: Push logs
         if: always()
         run: |
           for f in /tmp/logs/*.txt; do tail -n 120 "$f" > "$f.tail"; done
           git config user.name ci; git config user.email ci@example.com
-          git fetch origin ci-logs 2>/dev/null && git checkout ci-logs || git checkout --orphan ci-logs
+          git checkout --orphan ci-logs-linux
           git rm -rf . >/dev/null 2>&1 || true
           mkdir -p logs; cp /tmp/logs/*.tail logs/
           git add logs; git commit -m "linux logs" || true
-          git pull --rebase origin ci-logs 2>/dev/null || true
-          git push origin ci-logs
+          git push -f origin ci-logs-linux
 
   ios:
     runs-on: macos-latest
@@ -69,8 +66,8 @@ jobs:
         run: |
           for f in /tmp/logs/*.txt; do tail -n 120 "$f" > "$f.tail"; done
           git config user.name ci; git config user.email ci@example.com
-          git fetch origin ci-logs 2>/dev/null && git checkout ci-logs || git checkout --orphan ci-logs
+          git checkout --orphan ci-logs-ios
           git rm -rf . >/dev/null 2>&1 || true
           mkdir -p logs; cp /tmp/logs/*.tail logs/
           git add logs; git commit -m "ios logs" || true
-          for i in 1 2 3; do git pull --rebase origin ci-logs 2>/dev/null; git push origin ci-logs && break; sleep 5; done
+          git push -f origin ci-logs-ios
