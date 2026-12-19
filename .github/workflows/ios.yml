@@ -46,7 +46,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -105,41 +105,37 @@ jobs:
         run: npm run tauri -- ios init --ci --skip-targets-install
 
       - name: Archive unsigned iOS app
-        # The generated Xcode project runs its "Build Rust Code" phase, which
-        # compiles the `relay-app` crate for aarch64-apple-ios, links the core,
-        # and embeds the frontend. Signing is disabled for this archive.
-        #
-        # Xcode build phases inherit PATH from xcodebuild, so add Rust and
-        # Homebrew locations explicitly for the nested Tauri/Node invocation.
+        # The Xcode "Build Rust Code" phase talks to a Tauri CLI process, so the
+        # archive must be driven by `tauri ios build` rather than bare xcodebuild.
+        # Signing is disabled for every xcodebuild invocation through an xcconfig
+        # override (XCODE_XCCONFIG_FILE). The export step needs signing and is
+        # expected to fail; only the unsigned .xcarchive is used afterwards.
+        env:
+          APPLE_DEVELOPMENT_TEAM: "0000000000"
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+          mkdir -p "$RUNNER_TEMP/logs"
 
-          ARCHIVE_PATH="$RUNNER_TEMP/Relay.xcarchive"
-          rm -rf "$ARCHIVE_PATH" src-tauri/gen/apple/build
+          cat > "$RUNNER_TEMP/nosign.xcconfig" <<'XCC'
+          CODE_SIGNING_ALLOWED = NO
+          CODE_SIGNING_REQUIRED = NO
+          CODE_SIGN_IDENTITY =
+          DEVELOPMENT_TEAM =
+          XCC
+          export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/nosign.xcconfig"
 
-          PROJECT="$(ls -d src-tauri/gen/apple/*.xcodeproj | head -1)"
-          SCHEME="$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{f=1;next} f && /_iOS/{print $1; exit}')"
-          echo "Using project=$PROJECT scheme=$SCHEME"
+          npm run tauri -- ios build --ci --target aarch64 --export-method debugging \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-archive.log" || true
 
-          xcodebuild archive \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$ARCHIVE_PATH" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            | tee "$RUNNER_TEMP/xcodebuild-archive.log"
-
+          ARCHIVE_PATH="$(find src-tauri/gen/apple -name '*.xcarchive' -maxdepth 3 | head -1)"
+          echo "Found archive: ${ARCHIVE_PATH:-none}"
+          test -n "$ARCHIVE_PATH"
+          ARCHIVE_PATH="$PWD/$ARCHIVE_PATH"
           APP_PATH="$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -1)"
           test -d "$APP_PATH"
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
-
           echo "ARCHIVE_PATH=$ARCHIVE_PATH" >> "$GITHUB_ENV"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
 
       - name: Package unsigned .ipa (Payload/)
         # An .ipa is a zip with a top-level Payload/ folder. The app is still
@@ -170,7 +166,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Relay-ios-unsigned-xcarchive
-          path: ${{ runner.temp }}/Relay.xcarchive
+          path: ${{ env.ARCHIVE_PATH }}
           if-no-files-found: error
           retention-days: 7
 
@@ -182,3 +178,15 @@ jobs:
           path: ${{ runner.temp }}/xcodebuild-archive.log
           if-no-files-found: ignore
           retention-days: 3
+
+      - name: Push build log to ci-logs-ios branch
+        if: failure()
+        run: |
+          mkdir -p /tmp/l && tail -n 200 "$RUNNER_TEMP/xcodebuild-archive.log" > /tmp/l/ios-build.log.tail 2>/dev/null || echo "no log" > /tmp/l/ios-build.log.tail
+          grep -n -iE "error|failed" "$RUNNER_TEMP/xcodebuild-archive.log" 2>/dev/null | head -60 > /tmp/l/ios-errors.tail || true
+          git config user.name ci; git config user.email ci@example.com
+          git checkout --orphan ci-logs-ios
+          git rm -rf . >/dev/null 2>&1 || true
+          mkdir -p logs; cp /tmp/l/* logs/
+          git add logs; git commit -m "ios build log" || true
+          git push -f origin ci-logs-ios
