@@ -46,7 +46,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -200,15 +200,3 @@ jobs:
           path: ${{ runner.temp }}/xcodebuild-archive.log
           if-no-files-found: ignore
           retention-days: 3
-
-      - name: Push build log to ci-logs-ios branch
-        if: failure()
-        run: |
-          mkdir -p /tmp/l && tail -n 200 "$RUNNER_TEMP/xcodebuild-archive.log" > /tmp/l/ios-build.log.tail 2>/dev/null || echo "no log" > /tmp/l/ios-build.log.tail
-          grep -n -iE "error|failed" "$RUNNER_TEMP/xcodebuild-archive.log" 2>/dev/null | head -60 > /tmp/l/ios-errors.tail || true
-          git config user.name ci; git config user.email ci@example.com
-          git checkout --orphan ci-logs-ios
-          git rm -rf . >/dev/null 2>&1 || true
-          mkdir -p logs; cp /tmp/l/* logs/
-          git add logs; git commit -m "ios build log" || true
-          git push -f origin ci-logs-ios
