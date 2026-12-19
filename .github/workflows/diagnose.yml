@@ -29,14 +29,18 @@ jobs:
           npm ci > /tmp/logs/ios-npm-ci.txt 2>&1 || true
           npm run build > /tmp/logs/ios-frontend-build.txt 2>&1 || true
           npm run tauri -- ios init --ci --skip-targets-install > /tmp/logs/ios-tauri-init.txt 2>&1 || true
+          PROJECT="$(ls -d src-tauri/gen/apple/*.xcodeproj | head -1)"
+          SCHEME="$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{f=1;next} f && /_iOS/{print $1; exit}')"
+          echo "project=$PROJECT scheme=$SCHEME" > /tmp/logs/ios-detected.txt
+          xcodebuild -list -project "$PROJECT" >> /tmp/logs/ios-detected.txt 2>&1 || true
           xcodebuild archive \
-            -project src-tauri/gen/apple/Relay.xcodeproj \
-            -scheme Relay_iOS -configuration Release -sdk iphoneos \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Relay.xcarchive" \
             CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
             > /tmp/logs/ios-xcodebuild-full.txt 2>&1 || true
-          grep -n -iE "error|failed|warning: unable|No such" /tmp/logs/ios-xcodebuild-full.txt | head -60 > /tmp/logs/ios-xcodebuild-errors.txt || true
+          grep -n -iE "error:|failed|No such|\*\* ARCHIVE" /tmp/logs/ios-xcodebuild-full.txt | head -60 > /tmp/logs/ios-xcodebuild-errors.txt || true
       - name: Push logs
         if: always()
         run: |
