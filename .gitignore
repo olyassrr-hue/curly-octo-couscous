@@ -1,0 +1,16 @@
+# Dependencies and build output
+node_modules/
+dist/
+target/
+src-tauri/gen/
+
+# Local tooling
+.DS_Store
+*.log
+.vscode/
+.idea/
+
+# Local environment files
+.env
+.env.*
+!.env.example
