@@ -31,22 +31,25 @@ pub async fn configure(
         .map_err(describe)
 }
 
-/// Signs in with a name and a password. A new name makes the account.
+/// Signs in with an email address and a password. A new address makes the
+/// account. The display name is optional; the app uses the part before `@`.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn sign_in(
     state: State<'_, AppState>,
     project_url: String,
     anon_key: String,
-    display_name: String,
+    email: String,
     password: String,
+    display_name: Option<String>,
 ) -> CmdResult<SessionInfo> {
     state
         .core
         .sign_in(relay_core::SignInRequest {
             project_url,
             anon_key,
-            display_name,
+            email,
             password,
+            display_name: display_name.unwrap_or_default(),
         })
         .await
         .map_err(describe)

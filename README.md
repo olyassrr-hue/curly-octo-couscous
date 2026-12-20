@@ -11,10 +11,9 @@ you do not run a server of your own.
 - A message shows a clock while it sends and a Retry button if it fails.
 - No webview, no HTML/JS/CSS, no Matrix code, no third-party iOS packages.
 
-People sign in with a **name and a password**. There is no email. The app turns
-the name into one internal address (`u<hex>@relay.chat`) and Supabase holds the
-password, so the same name and password reach the same account on a new phone.
-Rooms and messages live in your own Supabase project.
+People sign in with an **email address and a password**, or with **Sign in with
+Apple**. Supabase holds the account, so the same email reaches the same account
+on a new phone. Rooms and messages live in your own Supabase project.
 
 ## Set up Supabase (one time, about 5 minutes)
 
@@ -25,10 +24,14 @@ Rooms and messages live in your own Supabase project.
    Then do the same with
    [`supabase/migrations/20261220100000_media.sql`](supabase/migrations/20261220100000_media.sql).
    That one makes the private bucket for pictures and voice notes.
-4. Open **Authentication**, then **Sign In / Providers**, then **Email**. Turn
-   **off** **Confirm email** and tap **Save**. People have no email, so the
-   project must not wait for a confirmation link.
-5. Open **Project Settings**, then **API keys**. Copy two values:
+4. Open **Authentication**, then **Sign In / Providers**. Keep **Email** on. You
+   can leave **Confirm email** on: Supabase then mails a link, and the person
+   signs in after they open it.
+5. For Apple, stay on **Sign In / Providers**, turn on **Apple**, and paste the
+   Service ID, the Team ID, the Key ID and the `.p8` key from your Apple
+   developer account. Add `https://ivdibqyywabamypkhgox.supabase.co/auth/v1/callback`
+   as a return URL in Apple.
+6. Open **Project Settings**, then **API keys**. Copy two values:
    - **Project URL**, like `https://abcd.supabase.co`
    - **anon public** key (the long key, not the service key)
 
@@ -48,17 +51,20 @@ will not install the app.
 
 ## First launch
 
-Type two things:
+Type two things, or use Apple:
 
-- **Your name**: the name other people see. A new name makes a new account.
+- **Email**: your address. A new address makes a new account. Open the link
+  Supabase mails before you sign in the first time.
 - **Password**: at least 6 characters.
 
-The project URL and the publishable key are already filled in. Tap **Start
-chatting**. The app saves the project, the name and the tokens, so the next
-launch goes straight to your rooms.
+The project URL and the publishable key are already filled in. Tap **Continue
+with email**, or tap **Sign in with Apple**. The app saves the project, the email
+and the tokens, so the next launch goes straight to your rooms.
 
-On a new phone, type the same name and password to get the same account back.
-There is no password reset, because there is no email: pick a password you keep.
+On a new phone, type the same email and password to get the same account back.
+
+Sign in with Apple needs the Apple provider in Supabase and the Apple capability
+in the app. A free Apple ID cannot sign it, so use email while you test.
 
 Then use the **+** button in the Rooms tab. Give the room a name, choose private or
 not, and tap **Create room**. The invite code is in the People tab and in the **⋯**
@@ -173,6 +179,7 @@ Pick your Apple team in the **Signing** tab, then press **Run**.
 
 - Voice and video calls need a media service such as LiveKit or Agora.
 - Push notifications need an Apple developer account and a Supabase edge function.
-- A password reset. Without an email there is no link to send, so a forgotten
-  password means a new name.
-- The desktop UI in `src/` still targets the old self-hosted command names.
+- A password reset screen. For now, use the reset mail from the Supabase
+  dashboard (Authentication, then Users).
+- Sign in with Apple on the desktop app. Windows and Linux have no Apple
+  sign-in, so the desktop app uses email and password.

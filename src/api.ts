@@ -20,8 +20,8 @@ export function clearMediaCache(): void {
 
 export const api = {
   bootstrap: () => invoke<BootstrapResponse>("bootstrap"),
-  signIn: (projectUrl: string, anonKey: string, displayName: string, password: string) =>
-    invoke<SessionInfo>("sign_in", { projectUrl, anonKey, displayName, password }),
+  signIn: (projectUrl: string, anonKey: string, email: string, password: string) =>
+    invoke<SessionInfo>("sign_in", { projectUrl, anonKey, email, password }),
   signOut: () => invoke<void>("sign_out"),
   refreshRooms: () => invoke<RoomSummary[]>("refresh_rooms"),
   createRoom: (name: string, topic: string, isPrivate: boolean, isSpace: boolean) =>

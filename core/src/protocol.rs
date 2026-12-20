@@ -1,12 +1,11 @@
-//! Supabase transport: name + password auth (`/auth/v1`), PostgREST
-//! (`/rest/v1`) and Storage (`/storage/v1`).
+//! Supabase transport: email + password auth and Sign in with Apple
+//! (`/auth/v1`), PostgREST (`/rest/v1`) and Storage (`/storage/v1`).
 //!
 //! Every call is plain HTTPS. The publishable key is safe in the app; the row
 //! level security rules in `supabase/migrations` decide what a person can read.
 //!
-//! A person has no email. The app turns the name into one fixed internal
-//! address (`u<hex>@relay.chat`) and Supabase holds the password. The person
-//! never sees the address.
+//! A person signs in with an email address and a password, or with Apple. The
+//! Apple identity token goes to Supabase, which keeps the account.
 
 use std::time::Duration;
 
@@ -19,9 +18,6 @@ use crate::{
     model::{CreateRoomRequest, MemberSummary, Message, RoomSummary, SendState},
 };
 
-/// Suffix of the internal address made from the name. Supabase rejects some
-/// made-up domains, so this one is checked to pass.
-const NAME_DOMAIN: &str = "relay.chat";
 /// Bucket that holds pictures and voice notes.
 pub(crate) const MEDIA_BUCKET: &str = "chat-media";
 
@@ -39,6 +35,8 @@ pub(crate) struct AuthTokens {
     pub access_token: String,
     pub refresh_token: String,
     pub user_id: Option<String>,
+    /// Name Supabase holds for the account, when it has one.
+    pub display_name: Option<String>,
 }
 
 /// One outgoing message row.
@@ -66,7 +64,7 @@ impl Supabase {
 
     // MARK: - Auth
 
-    /// Signs in with the address made from the name and the saved password.
+    /// Signs in with an email address and a password.
     pub async fn sign_in_with_password(
         &self,
         project_url: &str,
@@ -85,8 +83,8 @@ impl Supabase {
         parse_session(value)
     }
 
-    /// Makes one account for a name. The address is internal and never mailed
-    /// when the project has email confirmation off.
+    /// Makes one account for an email address. When the project asks people to
+    /// confirm by email, Supabase sends the link and returns no token.
     pub async fn sign_up_with_password(
         &self,
         project_url: &str,
@@ -106,6 +104,30 @@ impl Supabase {
             }));
 
         let value = self.execute_auth(request, "make your account").await?;
+        parse_session(value)
+    }
+
+    /// Signs in with the identity token from Sign in with Apple. `nonce` is the
+    /// raw value the token was made for; Supabase checks it.
+    pub async fn sign_in_with_id_token(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        id_token: &str,
+        nonce: &str,
+    ) -> Result<AuthTokens, CoreError> {
+        let request = self
+            .http
+            .post(endpoint(project_url, "/auth/v1/token"))
+            .query(&[("grant_type", "id_token")])
+            .header("apikey", anon_key)
+            .json(&json!({
+                "provider": "apple",
+                "id_token": id_token,
+                "nonce": nonce,
+            }));
+
+        let value = self.execute_auth(request, "sign in with Apple").await?;
         parse_session(value)
     }
 
@@ -422,29 +444,18 @@ impl Supabase {
     }
 }
 
-/// The internal address for a name. The same name always gives the same
-/// address, so the person can sign in again on any phone.
-pub(crate) fn email_for_name(name: &str) -> String {
-    let cleaned: String = name.trim().to_lowercase();
-    // FNV-1a, 64 bit: small, stable and needs no dependency.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in cleaned.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("u{hash:016x}@{NAME_DOMAIN}")
-}
-
 fn endpoint(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
 fn parse_session(value: Value) -> Result<AuthTokens, CoreError> {
     let parsed: AuthSession = serde_json::from_value(value)?;
+    let display_name = parsed.user.as_ref().and_then(AuthUser::display_name);
     Ok(AuthTokens {
         access_token: parsed.access_token.unwrap_or_default(),
         refresh_token: parsed.refresh_token.unwrap_or_default(),
         user_id: parsed.user.map(|user| user.id),
+        display_name,
     })
 }
 
@@ -471,7 +482,10 @@ fn describe(text: &str, status: u16) -> String {
                 return "Anonymous sign-ins are off in this Supabase project. Open Authentication, then Sign In / Providers, turn on Anonymous sign-ins, tap Save, and try again.".to_owned()
             }
             Some("email_address_invalid") => {
-                return "Supabase rejected the internal address for that name. Use letters and numbers only.".to_owned()
+                return "Supabase rejected that email address. Type a real address, for example ada@example.com.".to_owned()
+            }
+            Some("provider_disabled") | Some("oauth_provider_not_supported") => {
+                return "Apple sign-in is off in this Supabase project. Open Authentication, then Sign In / Providers, turn on Apple, tap Save, and try again.".to_owned()
             }
             Some("over_email_send_rate_limit") | Some("over_request_rate_limit") => {
                 return "Too many tries. Wait a minute, then try again.".to_owned()
@@ -525,6 +539,30 @@ struct AuthSession {
 #[derive(Debug, Deserialize)]
 struct AuthUser {
     id: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    user_metadata: Value,
+}
+
+impl AuthUser {
+    /// Name Supabase holds for the account: what the app sent at sign-up, or
+    /// the name Apple shared.
+    fn display_name(&self) -> Option<String> {
+        for key in ["display_name", "full_name", "name"] {
+            if let Some(found) = self.user_metadata.get(key).and_then(Value::as_str) {
+                let trimmed = found.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        self.email
+            .as_deref()
+            .and_then(|value| value.split('@').next())
+            .map(str::to_owned)
+            .filter(|value| !value.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
 use crate::{
-    client::SignInRequest, error::CoreError, model::CreateRoomRequest, Core, PROTOCOL_VERSION,
+    client::{AppleSignInRequest, SignInRequest},
+    error::CoreError,
+    model::CreateRoomRequest,
+    Core, PROTOCOL_VERSION,
 };
 
 /// C callback signature used by the Swift wrapper.
@@ -90,7 +93,7 @@ pub unsafe extern "C" fn relay_string_free(value: *mut c_char) {
 /// Protocol version understood by this core.
 #[no_mangle]
 pub extern "C" fn relay_core_version() -> *const c_char {
-    const VERSION: &str = "3\0";
+    const VERSION: &str = "4\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -185,6 +188,10 @@ impl RelayCore {
                 "signIn" => {
                     let request: SignInRequest = serde_json::from_value(args.clone())?;
                     to_value(core.sign_in(request).await?)
+                }
+                "signInWithApple" => {
+                    let request: AppleSignInRequest = serde_json::from_value(args.clone())?;
+                    to_value(core.sign_in_with_apple(request).await?)
                 }
                 "signOut" => {
                     core.sign_out().await?;

@@ -9,19 +9,19 @@ interface LoginScreenProps {
   onLogin: (
     projectUrl: string,
     anonKey: string,
-    displayName: string,
+    email: string,
     password: string,
   ) => Promise<void>;
 }
 
-/// Name and password only. The project URL and the publishable key are already
+/// Email and password. The project URL and the publishable key are already
 /// filled in, and are shown only when the person opens "Supabase project".
 export default function LoginScreen({
   defaultProjectUrl,
   defaultAnonKey,
   onLogin,
 }: LoginScreenProps) {
-  const [displayName, setDisplayName] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [projectUrl, setProjectUrl] = useState(defaultProjectUrl);
   const [anonKey, setAnonKey] = useState(defaultAnonKey);
@@ -36,12 +36,7 @@ export default function LoginScreen({
     setError(null);
     setBusy(true);
     try {
-      await onLogin(
-        projectUrl.trim(),
-        anonKey.trim(),
-        displayName.trim(),
-        password.trim(),
-      );
+      await onLogin(projectUrl.trim(), anonKey.trim(), email.trim(), password.trim());
     } catch (loginError) {
       setError(errorText(loginError));
     } finally {
@@ -79,19 +74,19 @@ export default function LoginScreen({
         <form className="login-card" onSubmit={handleSubmit}>
           <div className="login-card-head">
             <h2>Start chatting</h2>
-            <p>A new name makes a new account. No email.</p>
+            <p>A new email makes a new account. Supabase mails you a link first.</p>
           </div>
 
           <label className="field">
-            <span className="field-label">Your name</span>
+            <span className="field-label">Email</span>
             <input
               className="input"
-              type="text"
-              value={displayName}
-              onChange={(event) => setDisplayName(event.target.value)}
-              placeholder="Ada"
-              autoComplete="nickname"
-              maxLength={32}
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="ada@example.com"
+              autoComplete="email"
+              spellCheck={false}
               required
               disabled={busy}
             />
@@ -170,7 +165,7 @@ export default function LoginScreen({
           <button
             className="btn btn-primary btn-block btn-large"
             type="submit"
-            disabled={busy || displayName.trim().length < 2 || password.trim().length < 6}
+            disabled={busy || !email.includes("@") || password.trim().length < 6}
           >
             {busy ? (
               <>
@@ -183,7 +178,7 @@ export default function LoginScreen({
 
           <p className="login-privacy">
             <LockIcon size={14} />
-            The same name and password get your account back on another computer.
+            The same email and password get your account back on another computer.
           </p>
         </form>
       </section>

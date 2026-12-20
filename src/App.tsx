@@ -155,8 +155,8 @@ export default function App() {
   }, [session, activeRoomId, loadRoom]);
 
   const handleLogin = useCallback(
-    async (projectUrl: string, anonKey: string, displayName: string, password: string) => {
-      const info = await api.signIn(projectUrl, anonKey, displayName, password);
+    async (projectUrl: string, anonKey: string, email: string, password: string) => {
+      const info = await api.signIn(projectUrl, anonKey, email, password);
       clearMediaCache();
       setSession(info);
       setActiveRoomId(null);

@@ -25,7 +25,7 @@ final class AppState: ObservableObject {
     private enum Storage {
         static let projectURL = "relay.projectURL"
         static let anonKey = "relay.anonKey"
-        static let displayName = "relay.displayName"
+        static let email = "relay.email"
     }
 
     /// The one project this build talks to. Both values are public: row level
@@ -61,16 +61,17 @@ final class AppState: ObservableObject {
         return saved.isEmpty ? Defaults.publishableKey : saved
     }
 
-    var savedDisplayName: String {
-        UserDefaults.standard.string(forKey: Storage.displayName) ?? ""
+    var savedEmail: String {
+        UserDefaults.standard.string(forKey: Storage.email) ?? ""
     }
 
-    /// First run: store the Supabase project, then sign in with the name and
-    /// the password. A name the project has not seen yet makes the account.
+    /// First run: store the Supabase project, then sign in with the email
+    /// address and the password. An address the project has not seen yet makes
+    /// the account, after the person opens the link Supabase mails.
     func connect(
         projectURL: String,
         anonKey: String,
-        displayName: String,
+        email: String,
         password: String
     ) async {
         guard !isWorking, let bridge else { return }
@@ -80,19 +81,57 @@ final class AppState: ObservableObject {
         do {
             let url = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = anonKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let address = email.trimmingCharacters(in: .whitespacesAndNewlines)
             let secret = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
             let info: SessionInfo = try await bridge.request("signIn", [
                 "projectUrl": url,
                 "anonKey": key,
-                "displayName": name,
+                "email": address,
                 "password": secret,
             ])
 
             UserDefaults.standard.set(url, forKey: Storage.projectURL)
             UserDefaults.standard.set(key, forKey: Storage.anonKey)
-            UserDefaults.standard.set(name, forKey: Storage.displayName)
+            UserDefaults.standard.set(address, forKey: Storage.email)
+
+            session = info
+            isConfigured = true
+            syncPhase = .connected
+            errorMessage = nil
+            await refreshRooms()
+        } catch {
+            syncPhase = .error
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Sign in with Apple. The core sends the identity token and the nonce to
+    /// Supabase, which makes the account the first time.
+    func connectWithApple(
+        projectURL: String,
+        anonKey: String,
+        idToken: String,
+        nonce: String,
+        displayName: String
+    ) async {
+        guard !isWorking, let bridge else { return }
+        isWorking = true
+        defer { isWorking = false }
+
+        do {
+            let url = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = anonKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let info: SessionInfo = try await bridge.request("signInWithApple", [
+                "projectUrl": url,
+                "anonKey": key,
+                "idToken": idToken,
+                "nonce": nonce,
+                "displayName": displayName,
+            ])
+
+            UserDefaults.standard.set(url, forKey: Storage.projectURL)
+            UserDefaults.standard.set(key, forKey: Storage.anonKey)
 
             session = info
             isConfigured = true

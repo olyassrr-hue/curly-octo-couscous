@@ -14,7 +14,7 @@ use crate::{
         BootstrapResponse, CreateRoomRequest, MediaKind, MemberSummary, Message, RoomSummary,
         RoomView, SendState, SessionInfo, SyncPhase,
     },
-    protocol::{email_for_name, AuthTokens, Conn, Outgoing, Supabase},
+    protocol::{AuthTokens, Conn, Outgoing, Supabase},
     MAX_MEDIA_BYTES, MAX_MESSAGE_BYTES,
 };
 
@@ -22,17 +22,33 @@ use crate::{
 const RECENT_MESSAGES: u32 = 80;
 const SESSION_FILE: &str = "session.json";
 
-/// What the app sends to `signIn`: the Supabase project, the name and the
-/// password. There is no email: the app makes an internal address from the
-/// name, and Supabase keeps the password.
+/// What the app sends to `signIn`: the Supabase project, the email address and
+/// the password. `displayName` is optional: the app uses the part of the
+/// address before `@` when it is empty.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInRequest {
     pub project_url: String,
     pub anon_key: String,
-    pub display_name: String,
+    pub email: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// What the app sends to `signInWithApple`: the identity token Apple made, the
+/// raw nonce it was made for, and the name Apple shared (only the first time).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleSignInRequest {
+    pub project_url: String,
+    pub anon_key: String,
+    pub id_token: String,
+    #[serde(default)]
+    pub nonce: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 /// The engine. Cheap to clone: all state lives behind an `Arc`.
@@ -158,19 +174,14 @@ impl Core {
         }
     }
 
-    /// Signs in with a name and a password, saves the name and loads the room
-    /// list. A name the project has not seen yet makes the account.
+    /// Signs in with an email address and a password, saves the session and
+    /// loads the room list. An address the project has not seen yet makes the
+    /// account, after the person opens the link Supabase sends.
     pub async fn sign_in(&self, request: SignInRequest) -> Result<SessionInfo, CoreError> {
         let project_url = normalize_url(&request.project_url)?;
         let anon_key = check_key(&request.anon_key)?;
-        let display_name = {
-            let name = request.display_name.trim();
-            if name.is_empty() {
-                "Me".to_owned()
-            } else {
-                name.to_owned()
-            }
-        };
+        let email = check_email(&request.email)?;
+        let display_name = display_name_for(&request.display_name, &email);
 
         let mut session = self.inner.session.lock().await;
         let same_project = session.project_url == project_url && session.anon_key == anon_key;
@@ -182,23 +193,98 @@ impl Core {
         session.project_url = project_url.clone();
         session.anon_key = anon_key.clone();
         session.display_name = display_name.clone();
-        if session.device_id.is_empty() {
-            session.device_id = uuid::Uuid::new_v4().to_string();
-        }
 
         if session.access_token.is_empty() || session.user_id.is_empty() {
             let tokens = self
-                .start_session(&project_url, &anon_key, &display_name, &request.password)
+                .start_session(
+                    &project_url,
+                    &anon_key,
+                    &email,
+                    &request.password,
+                    &display_name,
+                )
                 .await?;
-            let Some(user_id) = tokens.user_id else {
+            let Some(user_id) = tokens.user_id.clone() else {
                 return Err(CoreError::server("Supabase did not return a user id."));
             };
             session.user_id = user_id;
             session.access_token = tokens.access_token;
             session.refresh_token = tokens.refresh_token;
+            if let Some(name) = tokens.display_name {
+                session.display_name = display_name_for(&name, &email);
+            }
         }
 
+        let info = self.complete(&mut session).await?;
+        drop(session);
+        Ok(self.announce(info).await)
+    }
+
+    /// Signs in with the identity token from Apple. Supabase makes the account
+    /// the first time, so the person needs no password on this device.
+    pub async fn sign_in_with_apple(
+        &self,
+        request: AppleSignInRequest,
+    ) -> Result<SessionInfo, CoreError> {
+        let project_url = normalize_url(&request.project_url)?;
+        let anon_key = check_key(&request.anon_key)?;
+        let id_token = request.id_token.trim();
+        if id_token.is_empty() {
+            return Err(CoreError::invalid(
+                "Apple did not send a sign-in token. Try again.",
+            ));
+        }
+
+        let tokens = self
+            .inner
+            .http
+            .sign_in_with_id_token(&project_url, &anon_key, id_token, request.nonce.trim())
+            .await?;
+        if tokens.access_token.is_empty() {
+            return Err(CoreError::NotAuthenticated);
+        }
+        let Some(user_id) = tokens.user_id.clone() else {
+            return Err(CoreError::server("Supabase did not return a user id."));
+        };
+        let display_name = {
+            let given = truncate_name(&request.display_name);
+            match (given.is_empty(), tokens.display_name.as_deref()) {
+                (false, _) => given,
+                (true, Some(name)) => truncate_name(name),
+                (true, None) => "Me".to_owned(),
+            }
+        };
+
+        let mut session = self.inner.session.lock().await;
+        let same_project = session.project_url == project_url && session.anon_key == anon_key;
+        if !same_project {
+            session.access_token.clear();
+            session.refresh_token.clear();
+            session.user_id.clear();
+        }
+        session.project_url = project_url;
+        session.anon_key = anon_key;
+        session.display_name = display_name;
+        session.user_id = user_id;
+        session.access_token = tokens.access_token;
+        session.refresh_token = tokens.refresh_token;
+
+        let info = self.complete(&mut session).await?;
+        drop(session);
+        Ok(self.announce(info).await)
+    }
+
+    /// Saves the profile row for the signed-in person and writes the session
+    /// file. The caller holds the session lock and releases it before
+    /// [`Self::announce`].
+    async fn complete(&self, session: &mut StoredSession) -> Result<SessionInfo, CoreError> {
+        if session.device_id.is_empty() {
+            session.device_id = uuid::Uuid::new_v4().to_string();
+        }
+        let project_url = session.project_url.clone();
+        let anon_key = session.anon_key.clone();
         let user_id = session.user_id.clone();
+        let display_name = session.display_name.clone();
         let conn = Conn {
             project_url: project_url.clone(),
             anon_key: anon_key.clone(),
@@ -221,14 +307,14 @@ impl Core {
                     .http
                     .refresh(&project_url, &anon_key, &session.refresh_token)
                     .await?;
-                session.access_token = tokens.access_token;
+                session.access_token = tokens.access_token.clone();
                 if !tokens.refresh_token.is_empty() {
                     session.refresh_token = tokens.refresh_token;
                 }
                 let fresh = Conn {
-                    project_url: project_url.clone(),
-                    anon_key: anon_key.clone(),
-                    access_token: session.access_token.clone(),
+                    project_url,
+                    anon_key,
+                    access_token: tokens.access_token,
                 };
                 self.inner
                     .http
@@ -238,10 +324,13 @@ impl Core {
             Err(error) => return Err(error),
         }
 
-        write_session(&self.inner.data_dir, &session)?;
-        let info = session.info();
-        drop(session);
+        write_session(&self.inner.data_dir, session)?;
+        Ok(session.info())
+    }
 
+    /// Emits the session event and loads the rooms. Call after the session lock
+    /// is released.
+    async fn announce(&self, info: SessionInfo) -> SessionInfo {
         self.emit(CoreEvent::SessionChanged {
             session: Some(info.clone()),
         });
@@ -250,26 +339,18 @@ impl Core {
             detail: None,
         });
         let _ = self.refresh_rooms().await;
-        Ok(info)
+        info
     }
 
-    /// Signs in, or makes the account when the name is new.
-    ///
-    /// The name maps to one fixed internal address, so the same name and the
-    /// same password reach the same account on any phone.
+    /// Signs in, or makes the account when the address is new.
     async fn start_session(
         &self,
         project_url: &str,
         anon_key: &str,
-        display_name: &str,
+        email: &str,
         password: &str,
+        display_name: &str,
     ) -> Result<AuthTokens, CoreError> {
-        if display_name.chars().count() < 2 {
-            return Err(CoreError::invalid("Use a name with at least 2 letters."));
-        }
-        if display_name.chars().count() > 32 {
-            return Err(CoreError::invalid("Use a name shorter than 32 letters."));
-        }
         let password = password.trim();
         if password.chars().count() < 6 {
             return Err(CoreError::invalid(
@@ -282,34 +363,34 @@ impl Core {
             ));
         }
 
-        let email = email_for_name(display_name);
         match self
             .inner
             .http
-            .sign_in_with_password(project_url, anon_key, &email, password)
+            .sign_in_with_password(project_url, anon_key, email, password)
             .await
         {
             Ok(tokens) if !tokens.access_token.is_empty() => Ok(tokens),
             Ok(_) => Err(needs_confirmation()),
             Err(error) if error.auth_code() == "email_not_confirmed" => {
-                // The name was made while the project still mailed a
-                // confirmation link. Turning that off fixes it.
+                // The account was made, but the person has not opened the link
+                // Supabase mailed yet.
                 Err(needs_confirmation())
             }
             Err(error) if error.auth_code() == "invalid_credentials" => {
-                // Either the name is new or the password is wrong. Try to make
-                // the account; an existing name answers `user_already_exists`.
+                // Either the address is new or the password is wrong. Try to
+                // make the account; an existing address answers
+                // `user_already_exists`.
                 match self
                     .inner
                     .http
-                    .sign_up_with_password(project_url, anon_key, &email, password, display_name)
+                    .sign_up_with_password(project_url, anon_key, email, password, display_name)
                     .await
                 {
                     Ok(tokens) if !tokens.access_token.is_empty() => Ok(tokens),
                     Ok(_) => Err(needs_confirmation()),
                     Err(second) if second.auth_code() == "user_already_exists" => {
                         Err(CoreError::invalid(
-                            "That name is taken and the password is different. Use the password you picked before, or choose another name.",
+                            "That email already has an account and the password is different. Type the password you picked before, or use Sign in with Apple.",
                         ))
                     }
                     Err(second) => Err(second),
@@ -969,8 +1050,54 @@ fn extension_for(content_type: &str) -> &'static str {
     }
 }
 
+/// The account exists, but the person must open the link Supabase mailed first.
 fn needs_confirmation() -> CoreError {
     CoreError::invalid(
-        "This Supabase project still asks people to confirm by email. Open Authentication, then Sign In / Providers, then Email, turn off Confirm email, tap Save, and try again.",
+        "Check your email. Supabase sent a link to that address. Open the link, then sign in again.",
     )
+}
+
+fn check_email(text: &str) -> Result<String, CoreError> {
+    let email = text.trim().to_lowercase();
+    let valid = match email.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && local.len() <= 64
+                && domain.len() >= 4
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        None => false,
+    };
+    if !valid || email.contains(char::is_whitespace) {
+        return Err(CoreError::invalid(
+            "Type your email address, for example ada@example.com.",
+        ));
+    }
+    Ok(email)
+}
+
+/// The name other people see. The part before `@` is the name when the person
+/// did not type one.
+fn display_name_for(given: &str, email: &str) -> String {
+    let name = truncate_name(given);
+    if !name.is_empty() {
+        return name;
+    }
+    let local = email.split('@').next().unwrap_or("");
+    let cleaned: String = local
+        .chars()
+        .filter(|letter| letter.is_alphanumeric() || *letter == '_' || *letter == '.')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "Me".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn truncate_name(text: &str) -> String {
+    text.trim().chars().take(32).collect()
 }

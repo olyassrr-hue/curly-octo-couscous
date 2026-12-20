@@ -1,20 +1,22 @@
+import AuthenticationServices
 import SwiftUI
 
-/// First screen. A person needs a name and a password only. The project URL
-/// and the publishable key are already filled in.
+/// First screen. A person signs in with an email address and a password, or
+/// with Apple. The project URL and the publishable key are already filled in.
 struct ConnectView: View {
     @EnvironmentObject private var app: AppState
 
     @State private var projectURL = ""
     @State private var anonKey = ""
-    @State private var displayName = ""
+    @State private var email = ""
     @State private var password = ""
+    @State private var nonce = ""
     @State private var showingAdvanced = false
 
     private var canSubmit: Bool {
         !projectURL.trimmingCharacters(in: .whitespaces).isEmpty
             && anonKey.trimmingCharacters(in: .whitespaces).count > 20
-            && displayName.trimmingCharacters(in: .whitespaces).count >= 2
+            && email.contains("@")
             && password.trimmingCharacters(in: .whitespaces).count >= 6
             && !app.isWorking
     }
@@ -33,29 +35,28 @@ struct ConnectView: View {
                 .padding(.top, 40)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    field(title: "Your name") {
-                        TextField("Ada", text: $displayName)
-                            .textInputAutocapitalization(.words)
+                    field(title: "Email") {
+                        TextField("ada@example.com", text: $email)
+                            .keyboardType(.emailAddress)
+                            .textContentType(.emailAddress)
+                            .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
 
                     field(title: "Password") {
                         SecureField("At least 6 characters", text: $password)
+                            .textContentType(.password)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
                 }
-
-                Text("A new name makes a new account. On a new phone, type the same name and password to get your account and your rooms back.")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
 
                 Button {
                     Task {
                         await app.connect(
                             projectURL: projectURL,
                             anonKey: anonKey,
-                            displayName: displayName,
+                            email: email,
                             password: password
                         )
                     }
@@ -65,7 +66,7 @@ struct ConnectView: View {
                         if app.isWorking {
                             ProgressView().tint(.white)
                         } else {
-                            Text("Start chatting").fontWeight(.semibold)
+                            Text("Continue with email").fontWeight(.semibold)
                         }
                         Spacer()
                     }
@@ -76,6 +77,35 @@ struct ConnectView: View {
                 }
                 .disabled(!canSubmit)
                 .buttonStyle(.plain)
+
+                HStack(spacing: 12) {
+                    Rectangle()
+                        .fill(Theme.muted.opacity(0.25))
+                        .frame(height: 1)
+                    Text("or")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                    Rectangle()
+                        .fill(Theme.muted.opacity(0.25))
+                        .frame(height: 1)
+                }
+
+                SignInWithAppleButton(.signIn) { request in
+                    let fresh = AppleSignIn.randomNonce()
+                    nonce = fresh
+                    request.requestedScopes = [.fullName, .email]
+                    request.nonce = AppleSignIn.sha256(fresh)
+                } onCompletion: { result in
+                    handleApple(result)
+                }
+                .signInWithAppleButtonStyle(.white)
+                .frame(height: 50)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .disabled(app.isWorking)
+
+                Text("A new email makes a new account. Supabase mails you a link first. On a new phone, use the same email and password to get your rooms back.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
 
                 DisclosureGroup(isExpanded: $showingAdvanced) {
                     VStack(alignment: .leading, spacing: 14) {
@@ -99,7 +129,7 @@ struct ConnectView: View {
                         .foregroundStyle(Theme.muted)
                 }
 
-                Text("The project URL and the API key are already filled in. Change them only for a different Supabase project.")
+                Text("The project URL and the API key are already filled in. Change them only for a different Supabase project. Apple sign-in needs the Apple provider turned on in Supabase.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
             }
@@ -113,7 +143,40 @@ struct ConnectView: View {
         .onAppear {
             if projectURL.isEmpty { projectURL = app.savedProjectURL }
             if anonKey.isEmpty { anonKey = app.savedAnonKey }
-            if displayName.isEmpty { displayName = app.savedDisplayName }
+            if email.isEmpty { email = app.savedEmail }
+        }
+    }
+
+    /// Apple hands back an identity token. The core swaps it for a Supabase
+    /// session, so this device keeps no password.
+    private func handleApple(_ result: Result<ASAuthorization, Error>) {
+        switch result {
+        case .success(let authorization):
+            guard
+                let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                let data = credential.identityToken,
+                let token = String(data: data, encoding: .utf8)
+            else {
+                app.errorMessage = "Apple did not send a sign-in token. Try again."
+                return
+            }
+            let shared = [credential.fullName?.givenName, credential.fullName?.familyName]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            let name = shared.isEmpty
+                ? AppleSignIn.name(from: AppleSignIn.email(in: token))
+                : shared
+            Task {
+                await app.connectWithApple(
+                    projectURL: projectURL,
+                    anonKey: anonKey,
+                    idToken: token,
+                    nonce: nonce,
+                    displayName: name
+                )
+            }
+        case .failure(let error):
+            app.errorMessage = error.localizedDescription
         }
     }
 
