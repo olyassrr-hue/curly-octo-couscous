@@ -1,0 +1,12 @@
+language = "C"
+include_guard = "RELAY_CORE_H"
+documentation = false
+style = "both"
+usize_is_size_t = true
+cpp_compat = true
+
+[export]
+include = ["RelayCore", "RelayEventCallback"]
+
+[fn]
+args = "auto"

@@ -1,23 +1,29 @@
 mod commands;
 
-use relay_core::MatrixCore;
+use relay_core::Core;
 use tauri::{Emitter, Manager};
 
-/// Shared application state. The Matrix core lives here and is independent of
-/// the webview.
+/// Shared application state. The standalone core lives here and is independent
+/// of the webview. iOS does not use this shell: it calls the core over its C ABI.
 pub struct AppState {
-    pub core: MatrixCore,
+    pub core: Core,
 }
 
-/// Entry point used by desktop `main.rs` and by the Tauri iOS runtime.
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Entry point for the desktop shell.
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             // The host supplies the platform data directory. The core itself
-            // has no OS-path logic, so it also builds for aarch64-apple-ios.
+            // has no OS-path logic, so the same crate builds for iOS.
             let data_dir = app.path().app_data_dir()?;
-            let core = MatrixCore::new(data_dir)?;
+            let core = Core::new(data_dir)?;
+
+            // Restore a saved token session, then open the live socket.
+            if let Ok(session) = tauri::async_runtime::block_on(core.bootstrap()) {
+                if session.authenticated {
+                    core.connect();
+                }
+            }
 
             // Forward typed core events to the webview on `core://event`.
             let mut events = core.subscribe();
@@ -39,16 +45,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
-            commands::login,
-            commands::logout,
+            commands::configure,
+            commands::sign_in,
+            commands::sign_out,
+            commands::rooms,
+            commands::refresh_rooms,
+            commands::create_room,
+            commands::join_room,
             commands::open_room,
             commands::load_older,
             commands::send_message,
-            commands::edit_message,
+            commands::retry_message,
             commands::send_typing,
-            commands::send_attachment,
-            commands::mark_room_read,
-            commands::get_media,
+            commands::start_call,
+            commands::call_action,
+            commands::call_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Relay");

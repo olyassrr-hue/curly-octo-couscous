@@ -1,6 +1,6 @@
 [package]
 name = "relay-core"
-description = "Platform-neutral Matrix core for Relay: session, sync, rooms, timelines and actions."
+description = "Standalone Relay core: WebSocket + REST/JSON protocol, local cache, calls, C ABI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,15 +9,16 @@ license.workspace = true
 [lib]
 name = "relay_core"
 path = "src/lib.rs"
+# staticlib: linked into the SwiftUI app. rlib: used by the desktop shell and tests.
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-base64 = "0.22"
 futures-util = "0.3"
-matrix-sdk = { version = "0.21.0", features = ["bundled-sqlite", "markdown"] }
-matrix-sdk-ui = { version = "0.21.0", default-features = false }
-mime = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tracing.workspace = true

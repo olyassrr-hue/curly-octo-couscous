@@ -1,14 +1,13 @@
 name: iOS unsigned archive
 
-# Compiles an UNSIGNED arm64 iOS archive on a GitHub-hosted macOS runner.
-# The artifacts are meant for local sideloading: download Relay-unsigned.ipa
-# (or wrap the .xcarchive app in Payload/ yourself), then sign it with KSign.
+# Builds the standalone Rust core for aarch64-apple-ios, generates the C FFI
+# bindings, and archives the native SwiftUI app with signing turned off.
+# The .xcarchive is meant for local KSign signing on the iPhone.
 #
-# Runner minutes are conserved by:
-# - running only on workflow_dispatch or pushes to main that touch iOS inputs;
-# - no pull_request trigger by default (add one below if you want PR checks);
-# - one job, one architecture (aarch64-apple-ios), no simulator build;
-# - cancelling superseded runs on the same ref.
+# Runner minutes stay low because:
+# - only workflow_dispatch or pushes to main that touch iOS/core inputs run;
+# - there is no simulator build and no pull_request trigger;
+# - one architecture (aarch64-apple-ios), one job, superseded runs cancel.
 
 on:
   workflow_dispatch:
@@ -16,30 +15,11 @@ on:
     branches: [main]
     paths:
       - "core/**"
-      - "src-tauri/**"
-      - "src/**"
-      - "index.html"
-      - "package.json"
-      - "package-lock.json"
+      - "ios/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "vite.config.ts"
-      - "tsconfig.json"
-      - "app-icon.svg"
+      - "cbindgen.toml"
       - ".github/workflows/ios.yml"
-  # To also validate pull requests, uncomment this block:
-  # pull_request:
-  #   paths:
-  #     - "core/**"
-  #     - "src-tauri/**"
-  #     - "src/**"
-  #     - "package.json"
-  #     - "package-lock.json"
-  #     - "Cargo.toml"
-  #     - "Cargo.lock"
-  #     - "vite.config.ts"
-  #     - "tsconfig.json"
-  #     - ".github/workflows/ios.yml"
 
 concurrency:
   group: ios-unsigned-${{ github.ref }}
@@ -56,17 +36,11 @@ jobs:
   archive:
     name: Build unsigned iOS archive (arm64)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
 
       - name: Install Rust with the aarch64-apple-ios target
         uses: dtolnay/rust-toolchain@stable
@@ -82,113 +56,104 @@ jobs:
           workspaces: ". -> target"
           key: ios-aarch64-apple-ios
 
-      - name: Ensure XcodeGen is installed
-        # `tauri ios init` uses xcodegen to generate the Xcode project.
-        # macos-latest images normally include it through Homebrew; install it
-        # only when missing.
+      - name: Generate FFI bindings (cbindgen)
+        # The committed header in ios/Relay/FFI is what Swift imports. This step
+        # regenerates it and reports drift, so a mismatch never breaks the build.
         run: |
+          set -uo pipefail
+          mkdir -p build/bindings
+          if ! command -v cbindgen >/dev/null 2>&1; then
+            brew install cbindgen
+          fi
+          cbindgen --config cbindgen.toml --crate relay-core \
+            --output build/bindings/relay_core.h || true
+          if [ -f build/bindings/relay_core.h ]; then
+            echo "Generated header:"
+            sed -n '1,40p' build/bindings/relay_core.h
+            diff -u ios/Relay/FFI/relay_core.h build/bindings/relay_core.h \
+              || echo "::warning::generated header differs from ios/Relay/FFI/relay_core.h"
+          fi
+
+      - name: Build Rust core static library
+        run: cargo build --release -p relay-core --target aarch64-apple-ios
+
+      - name: Assemble XCFramework and link library
+        run: |
+          set -euo pipefail
+          mkdir -p ios/Frameworks
+          LIB="target/aarch64-apple-ios/release/librelay_core.a"
+          test -f "$LIB"
+          cp "$LIB" ios/Frameworks/librelay_core.a
+
+          rm -rf ios/Frameworks/RelayCore.xcframework
+          xcodebuild -create-xcframework \
+            -library "$LIB" \
+            -headers ios/Relay/FFI \
+            -output ios/Frameworks/RelayCore.xcframework
+
+          test -d ios/Frameworks/RelayCore.xcframework
+          lipo -info ios/Frameworks/librelay_core.a
+
+      - name: Generate the Xcode project (XcodeGen)
+        run: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
-          xcodegen --version
+          cd ios
+          xcodegen generate
+          xcodebuild -list -project Relay.xcodeproj
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build frontend assets
-        run: npm run build
-
-      - name: Initialize Tauri iOS project
-        # Generates src-tauri/gen/apple/Relay.xcodeproj (scheme: Relay_iOS).
-        # --ci skips prompts. --skip-targets-install is safe because the Rust
-        # target was installed in the step above.
-        run: npm run tauri -- ios init --ci --skip-targets-install
-
-      - name: Archive unsigned iOS app
-        # The Xcode "Build Rust Code" phase talks to a Tauri CLI process, so the
-        # archive must be driven by `tauri ios build` rather than bare xcodebuild.
-        # Signing is disabled for every xcodebuild invocation through an xcconfig
-        # override (XCODE_XCCONFIG_FILE). The export step needs signing and is
-        # expected to fail; only the unsigned .xcarchive is used afterwards.
-        env:
-          APPLE_DEVELOPMENT_TEAM: "0000000000"
+      - name: Archive the app without signing
         run: |
-          set -uo pipefail
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-          mkdir -p "$RUNNER_TEMP/logs"
-
-          cat > "$RUNNER_TEMP/nosign.xcconfig" <<'XCC'
-          CODE_SIGNING_ALLOWED = NO
-          CODE_SIGNING_REQUIRED = NO
-          CODE_SIGN_IDENTITY =
-          DEVELOPMENT_TEAM =
-          XCC
-          export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/nosign.xcconfig"
-
-          # `tauri ios build` calls `xcodebuild` by name and asks for automatic
-          # signing. Put a wrapper first on PATH that removes the signing flags
-          # and forces signing off for every build/archive call.
-          mkdir -p "$RUNNER_TEMP/bin"
-          cat > "$RUNNER_TEMP/bin/xcodebuild" <<'WRAP'
-          #!/bin/bash
-          REAL=/usr/bin/xcodebuild
-          for a in "$@"; do
-            if [ "$a" = "-exportArchive" ]; then exec "$REAL" "$@"; fi
-          done
-          args=()
-          for a in "$@"; do
-            case "$a" in
-              -allowProvisioningUpdates|DEVELOPMENT_TEAM=*) ;;
-              *) args+=("$a") ;;
-            esac
-          done
-          exec "$REAL" "${args[@]}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual
-          WRAP
-          chmod +x "$RUNNER_TEMP/bin/xcodebuild"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
-
-          npm run tauri -- ios build --ci --target aarch64 --export-method debugging \
-            2>&1 | tee "$RUNNER_TEMP/xcodebuild-archive.log" || true
-
-          ARCHIVE_PATH="$(find src-tauri/gen/apple -name '*.xcarchive' -maxdepth 3 | head -1)"
-          echo "Found archive: ${ARCHIVE_PATH:-none}"
-          test -n "$ARCHIVE_PATH"
-          ARCHIVE_PATH="$PWD/$ARCHIVE_PATH"
-          APP_PATH="$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -1)"
-          test -d "$APP_PATH"
-          echo "ARCHIVE_PATH=$ARCHIVE_PATH" >> "$GITHUB_ENV"
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
-
-      - name: Package unsigned .ipa (Payload/)
-        # An .ipa is a zip with a top-level Payload/ folder. The app is still
-        # unsigned here; KSign signs it on the iPhone before installation.
-        run: |
-          set -euo pipefail
-          IPA_STAGE="$RUNNER_TEMP/ipa"
-          IPA_PATH="$RUNNER_TEMP/Relay-unsigned.ipa"
-
-          rm -rf "$IPA_STAGE" "$IPA_PATH"
-          mkdir -p "$IPA_STAGE/Payload"
-          cp -R "$APP_PATH" "$IPA_STAGE/Payload/"
-          (cd "$IPA_STAGE" && zip -qry "$IPA_PATH" Payload)
-
-          test -f "$IPA_PATH"
-          unzip -l "$IPA_PATH" | grep -qE "Payload/[^/]+\.app/"
-          echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
-
-      - name: Upload unsigned .ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: Relay-ios-unsigned-ipa
-          path: ${{ runner.temp }}/Relay-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 7
+          set -eo pipefail
+          cd ios
+          xcodebuild archive \
+            -project Relay.xcodeproj \
+            -scheme Relay \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/Relay.xcarchive" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            2>&1 | tee archive.log
+          test -d "$PWD/build/Relay.xcarchive"
 
       - name: Upload unsigned .xcarchive
         uses: actions/upload-artifact@v4
         with:
           name: Relay-ios-unsigned-xcarchive
-          path: ${{ env.ARCHIVE_PATH }}
+          path: ios/build/Relay.xcarchive
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Package an unsigned .ipa (ready for KSign on the iPhone)
+        run: |
+          set -euo pipefail
+          APP="ios/build/Relay.xcarchive/Products/Applications/Relay.app"
+          test -d "$APP"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          ( cd build/ipa && zip -qry "$GITHUB_WORKSPACE/Relay-unsigned.ipa" Payload )
+          ls -lh Relay-unsigned.ipa
+
+      - name: Upload unsigned .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Relay-unsigned-ipa
+          path: Relay-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload RelayCore.xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: RelayCore-xcframework
+          path: ios/Frameworks/RelayCore.xcframework
           if-no-files-found: error
           retention-days: 7
 
@@ -197,6 +162,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Relay-ios-xcodebuild-log
-          path: ${{ runner.temp }}/xcodebuild-archive.log
+          path: ios/archive.log
           if-no-files-found: ignore
           retention-days: 3

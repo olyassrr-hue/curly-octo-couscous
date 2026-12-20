@@ -1,6 +1,6 @@
 [package]
 name = "relay-app"
-description = "Relay desktop and iOS shell"
+description = "Relay desktop shell (Tauri). The iOS app is native SwiftUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-base64 = "0.22"
 relay-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true

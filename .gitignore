@@ -4,6 +4,19 @@ dist/
 target/
 src-tauri/gen/
 
+# Xcode / iOS
+ios/build/
+ios/DerivedData/
+ios/Frameworks/
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+*.xcarchive
+*.xcresult
+*.ipa
+*.dSYM.zip
+xcuserdata/
+DerivedData/
+
 # Local tooling
 .DS_Store
 *.log
