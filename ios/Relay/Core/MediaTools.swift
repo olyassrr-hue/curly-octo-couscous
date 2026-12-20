@@ -1,6 +1,75 @@
 import AVFoundation
+import ImageIO
 import SwiftUI
 import UIKit
+
+/// Problems that can happen while a picture is prepared for sending.
+enum PhotoError: LocalizedError {
+    case emptyImage
+    case unreadable
+    case encodeFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyImage:
+            return "The picture has no data."
+        case .unreadable:
+            return "The picture format is not supported."
+        case .encodeFailed:
+            return "The picture could not be turned into a JPEG file."
+        }
+    }
+}
+
+/// Decodes and shrinks a picture before it goes to the network. The work uses
+/// ImageIO, so a large photo never fills the memory.
+enum PhotoTools {
+    /// Longest side of a sent picture, in pixels.
+    static let maxSide: CGFloat = 1280
+    /// JPEG quality of a sent picture.
+    static let quality: CGFloat = 0.8
+
+    /// Shrinks JPEG or PNG data to `maxSide` and returns JPEG data.
+    static func downsampledJPEG(
+        _ data: Data,
+        maxSide: CGFloat = PhotoTools.maxSide,
+        quality: CGFloat = PhotoTools.quality
+    ) throws -> Data {
+        guard !data.isEmpty else { throw PhotoError.emptyImage }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+            throw PhotoError.unreadable
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxSide),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else {
+            throw PhotoError.unreadable
+        }
+        let image = UIImage(cgImage: cgImage)
+        guard let jpeg = image.jpegData(compressionQuality: quality) else {
+            throw PhotoError.encodeFailed
+        }
+        return jpeg
+    }
+
+    /// Shrinks an in-memory picture (the camera) and returns JPEG data.
+    static func jpegData(
+        from image: UIImage,
+        maxSide: CGFloat = PhotoTools.maxSide,
+        quality: CGFloat = PhotoTools.quality
+    ) throws -> Data {
+        let small = image.scaledToMaxSide(maxSide)
+        guard let jpeg = small.jpegData(compressionQuality: quality) else {
+            throw PhotoError.encodeFailed
+        }
+        return jpeg
+    }
+}
 
 /// Camera sheet. iOS has no SwiftUI camera, so this wraps the UIKit picker.
 struct CameraPicker: UIViewControllerRepresentable {

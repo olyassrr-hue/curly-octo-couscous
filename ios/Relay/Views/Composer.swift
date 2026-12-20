@@ -19,6 +19,17 @@ struct Composer: View {
     @State private var showingLibrary = false
     @State private var showingCamera = false
     @State private var showingMicDenied = false
+    @State private var photoError: String?
+    @State private var isLoadingPhoto = false
+
+    private var photoErrorBinding: Binding<Bool> {
+        Binding(
+            get: { photoError != nil },
+            set: { presented in
+                if !presented { photoError = nil }
+            }
+        )
+    }
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -55,7 +66,11 @@ struct Composer: View {
         .photosPicker(isPresented: $showingLibrary, selection: $pickerItem, matching: .images)
         .onChange(of: pickerItem) { item in
             guard let item else { return }
-            Task { await load(item) }
+            isLoadingPhoto = true
+            Task {
+                await load(item)
+                isLoadingPhoto = false
+            }
         }
         .fullScreenCover(isPresented: $showingCamera) {
             CameraPicker(
@@ -72,6 +87,11 @@ struct Composer: View {
         } message: {
             Text("Open Settings, then Relay, and turn on Microphone.")
         }
+        .alert("Could not send the picture", isPresented: photoErrorBinding) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(photoError ?? "")
+        }
     }
 
     // MARK: - Pieces
@@ -82,7 +102,7 @@ struct Composer: View {
         } label: {
             ZStack {
                 Circle().fill(Theme.composer)
-                if isBusy {
+                if isBusy || isLoadingPhoto {
                     ProgressView().tint(Theme.muted)
                 } else {
                     Image(systemName: "plus")
@@ -182,19 +202,38 @@ struct Composer: View {
         isFocused = true
     }
 
+    /// Reads the selected item, shrinks it, then hands JPEG data to the room.
+    /// Every step can fail, so each one is guarded and any failure shows an
+    /// alert in place of a crash.
     private func load(_ item: PhotosPickerItem) async {
         defer { pickerItem = nil }
-        guard
-            let data = try? await item.loadTransferable(type: Data.self),
-            let image = UIImage(data: data)
-        else { return }
-        send(image: image)
+        do {
+            guard let raw = try await item.loadTransferable(type: Data.self) else {
+                throw PhotoError.unreadable
+            }
+            let data = try PhotoTools.downsampledJPEG(raw)
+            guard !data.isEmpty else { throw PhotoError.emptyImage }
+            onSendPhoto(data)
+        } catch {
+            photoError = Self.text(for: error)
+        }
     }
 
     private func send(image: UIImage) {
-        let small = image.scaledToMaxSide(1600)
-        guard let data = small.jpegData(compressionQuality: 0.75) else { return }
-        onSendPhoto(data)
+        do {
+            let data = try PhotoTools.jpegData(from: image)
+            guard !data.isEmpty else { throw PhotoError.emptyImage }
+            onSendPhoto(data)
+        } catch {
+            photoError = Self.text(for: error)
+        }
+    }
+
+    private static func text(for error: Error) -> String {
+        if let photo = error as? PhotoError, let message = photo.errorDescription {
+            return message
+        }
+        return error.localizedDescription
     }
 
     private func startRecording() {

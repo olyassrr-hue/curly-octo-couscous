@@ -308,13 +308,23 @@ final class AppState: ObservableObject {
     /// post the message, then removes the file.
     func sendPhoto(_ data: Data, in roomId: String) async {
         guard let bridge else { return }
+        guard !data.isEmpty else {
+            errorMessage = "The picture has no data."
+            return
+        }
         isUploadingFile = true
         defer { isUploadingFile = false }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("relay-\(UUID().uuidString).jpg")
+        let wrote = (try? data.write(to: url, options: .atomic)) != nil
+        guard wrote else {
+            errorMessage = "The picture could not be saved on this phone."
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
         do {
-            try data.write(to: url, options: .atomic)
-            defer { try? FileManager.default.removeItem(at: url) }
+            // The engine puts the file in the private bucket and posts the row.
+            // Its error text names what failed, so it reaches the alert as is.
             let message: ChatMessage = try await bridge.request("sendMedia", [
                 "roomId": roomId,
                 "kind": MediaKind.image.rawValue,
@@ -323,7 +333,7 @@ final class AppState: ObservableObject {
             ])
             merge(message, into: roomId)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = "Could not send the picture. \(error.localizedDescription)"
         }
     }
 
@@ -341,7 +351,7 @@ final class AppState: ObservableObject {
             ])
             merge(message, into: roomId)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = "Could not send the voice note. \(error.localizedDescription)"
         }
         try? FileManager.default.removeItem(at: fileURL)
     }
