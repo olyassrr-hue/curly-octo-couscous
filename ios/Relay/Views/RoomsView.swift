@@ -104,7 +104,7 @@ struct RoomRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: room.isDirect ? "person.fill" : "number")
+            Image(systemName: room.isSpace ? "square.grid.2x2.fill" : "number")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.text)
                 .frame(width: 38, height: 38)
@@ -116,7 +116,7 @@ struct RoomRow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
-                    if room.visibility == "private" {
+                    if room.isPrivate {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(Theme.muted)
@@ -130,14 +130,9 @@ struct RoomRow: View {
 
             Spacer(minLength: 6)
 
-            if room.unread > 0 {
-                Text("\(room.unread)")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Theme.accent, in: Capsule())
-            }
+            Text("\(room.memberCount)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.muted)
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())

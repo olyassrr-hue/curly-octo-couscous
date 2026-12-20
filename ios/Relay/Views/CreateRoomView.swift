@@ -8,8 +8,8 @@ struct CreateRoomView: View {
 
     @State private var name = ""
     @State private var topic = ""
-    @State private var isPublic = false
-    @State private var inviteCode = ""
+    @State private var isPrivate = true
+    @State private var isSpace = false
     @State private var joinCode = ""
     @State private var error: String?
     @State private var isWorking = false
@@ -20,20 +20,14 @@ struct CreateRoomView: View {
                 Section {
                     TextField("Room name", text: $name)
                     TextField("Topic (optional)", text: $topic)
-                    Picker("Visibility", selection: $isPublic) {
-                        Text("Private").tag(false)
-                        Text("Public").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    TextField("Invite code (optional)", text: $inviteCode)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    Toggle("Private room", isOn: $isPrivate)
+                    Toggle("Make it a space", isOn: $isSpace)
                 } header: {
                     Text("Create a room")
                 } footer: {
-                    Text(isPublic
-                         ? "Anyone with the server address can find this room."
-                         : "Only people with the invite code can join.")
+                    Text(isPrivate
+                         ? "Only people with the invite code can join. You get the code after the room is made."
+                         : "Anyone in the server can join with the invite code.")
                         .foregroundStyle(Theme.muted)
                 }
 
@@ -95,8 +89,8 @@ struct CreateRoomView: View {
             let room = try await app.createRoom(
                 name: name.trimmingCharacters(in: .whitespaces),
                 topic: topic.trimmingCharacters(in: .whitespaces),
-                isPublic: isPublic,
-                inviteCode: inviteCode.trimmingCharacters(in: .whitespaces)
+                isPrivate: isPrivate,
+                isSpace: isSpace
             )
             onCreated(room)
             dismiss()

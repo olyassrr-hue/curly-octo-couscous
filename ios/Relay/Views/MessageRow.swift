@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MessageRow: View {
     let message: ChatMessage
+    let isOwn: Bool
     let showHeader: Bool
     let onRetry: () -> Void
 
@@ -14,7 +15,7 @@ struct MessageRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             if showHeader {
-                AvatarView(name: message.senderName, id: message.senderId, size: 36)
+                AvatarView(name: message.authorName, id: message.authorId, size: 36)
             } else {
                 Color.clear.frame(width: 36, height: 1)
             }
@@ -22,24 +23,19 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 if showHeader {
                     HStack(spacing: 6) {
-                        Text(message.senderName)
+                        Text(message.authorName)
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(message.isOwn ? Theme.accent : Theme.text)
+                            .foregroundStyle(isOwn ? Theme.accent : Theme.text)
                         Text(timeText)
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.muted)
-                        if message.isEdited {
-                            Text("(edited)")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Theme.muted)
-                        }
                     }
                 }
 
                 HStack(alignment: .bottom, spacing: 6) {
-                    Text(message.isDeleted ? "This message was deleted." : message.body)
+                    Text(message.body)
                         .font(.system(size: 15))
-                        .foregroundStyle(message.isDeleted ? Theme.muted : Theme.text)
+                        .foregroundStyle(Theme.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
 

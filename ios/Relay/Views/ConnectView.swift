@@ -1,17 +1,18 @@
 import SwiftUI
 
-/// Server address + access token. The core stores the token session and caches
-/// rooms locally, so the next launch skips this screen.
+/// First screen. The app talks straight to Supabase, so it only needs the
+/// project URL and the anon public key, plus the name people will see.
 struct ConnectView: View {
     @EnvironmentObject private var app: AppState
 
-    @State private var serverUrl = "https://"
-    @State private var token = ""
+    @State private var projectURL = ""
+    @State private var anonKey = ""
     @State private var displayName = ""
 
     private var canSubmit: Bool {
-        token.trimmingCharacters(in: .whitespaces).count > 2
-            && serverUrl.contains("://")
+        !projectURL.trimmingCharacters(in: .whitespaces).isEmpty
+            && anonKey.trimmingCharacters(in: .whitespaces).count > 20
+            && !displayName.trimmingCharacters(in: .whitespaces).isEmpty
             && !app.isWorking
     }
 
@@ -22,37 +23,38 @@ struct ConnectView: View {
                     Text("Relay")
                         .font(.system(size: 38, weight: .bold))
                         .foregroundStyle(Theme.text)
-                    Text("Your rooms, natively on iPhone.")
+                    Text("Chat with your people. No server to run.")
                         .font(.subheadline)
                         .foregroundStyle(Theme.muted)
                 }
                 .padding(.top, 40)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    field(title: "Server address") {
-                        TextField("https://chat.example.com", text: $serverUrl)
+                    field(title: "Your name") {
+                        TextField("Ada", text: $displayName)
+                            .textInputAutocapitalization(.words)
+                            .autocorrectionDisabled()
+                    }
+
+                    field(title: "Project URL") {
+                        TextField("https://abcd.supabase.co", text: $projectURL)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
 
-                    field(title: "Access token") {
-                        SecureField("Paste your token", text: $token)
+                    field(title: "Anon public key") {
+                        SecureField("Paste the anon public key", text: $anonKey)
                             .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-
-                    field(title: "Display name (optional)") {
-                        TextField("Ada", text: $displayName)
                             .autocorrectionDisabled()
                     }
                 }
 
                 Button {
                     Task {
-                        await app.signIn(
-                            serverUrl: serverUrl,
-                            token: token,
+                        await app.connect(
+                            projectURL: projectURL,
+                            anonKey: anonKey,
                             displayName: displayName
                         )
                     }
@@ -62,7 +64,7 @@ struct ConnectView: View {
                         if app.isWorking {
                             ProgressView().tint(.white)
                         } else {
-                            Text("Connect").fontWeight(.semibold)
+                            Text("Start chatting").fontWeight(.semibold)
                         }
                         Spacer()
                     }
@@ -74,22 +76,22 @@ struct ConnectView: View {
                 .disabled(!canSubmit)
                 .buttonStyle(.plain)
 
-                if let startupError = app.startupError {
-                    Text(startupError)
-                        .font(.footnote)
-                        .foregroundStyle(Theme.danger)
-                }
-
-                Text("Relay never sends your token anywhere except your own server. Rooms and messages are cached on this device.")
+                Text("Both values are in your Supabase dashboard: Project Settings, then API. The anon public key is safe to use in an app.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 22)
+            .padding(.bottom, 40)
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
         }
         .relayBackground()
         .scrollDismissesKeyboard(.interactively)
+        .onAppear {
+            if projectURL.isEmpty { projectURL = app.savedProjectURL }
+            if anonKey.isEmpty { anonKey = app.savedAnonKey }
+            if displayName.isEmpty { displayName = app.savedDisplayName }
+        }
     }
 
     private func field<Content: View>(

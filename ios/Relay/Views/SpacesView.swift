@@ -69,7 +69,7 @@ struct SpacesView: View {
                             Task { await app.open(roomId: room.id) }
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: room.isDirect ? "person.fill" : "number")
+                                Image(systemName: "number")
                                     .foregroundStyle(Theme.muted)
                                 Text(room.name)
                                     .foregroundStyle(Theme.text)

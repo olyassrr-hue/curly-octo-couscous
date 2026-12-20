@@ -7,7 +7,6 @@ struct Composer: View {
     @FocusState.Binding var isFocused: Bool
     let placeholder: String
     let onSend: () -> Void
-    let onLoadOlder: () -> Void
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -15,10 +14,6 @@ struct Composer: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            RoundIconButton(systemName: "arrow.up.circle", size: 34) {
-                onLoadOlder()
-            }
-
             TextField(placeholder, text: $text, axis: .vertical)
                 .focused($isFocused)
                 .lineLimit(1...5)

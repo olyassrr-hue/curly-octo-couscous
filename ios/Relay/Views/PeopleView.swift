@@ -16,7 +16,6 @@ struct PeopleView: View {
                         MemberRow(
                             name: session.displayName,
                             id: session.userId,
-                            online: true,
                             isOwn: true
                         )
                         .listRowBackground(Theme.sidebar)
@@ -27,7 +26,7 @@ struct PeopleView: View {
                     if members.isEmpty {
                         Text(app.activeRoomId == nil
                              ? "Open a room to see its members."
-                             : "No members are cached yet. Pull to refresh.")
+                             : "No members yet.")
                             .font(.subheadline)
                             .foregroundStyle(Theme.muted)
                             .listRowBackground(Color.clear)
@@ -36,7 +35,6 @@ struct PeopleView: View {
                             MemberRow(
                                 name: member.displayName,
                                 id: member.userId,
-                                online: member.isOnline,
                                 isOwn: member.isOwn
                             )
                             .listRowBackground(Theme.sidebar)
@@ -45,6 +43,20 @@ struct PeopleView: View {
                 } header: {
                     Text(app.room(id: app.activeRoomId)?.name ?? "Room")
                         .foregroundStyle(Theme.muted)
+                }
+
+                if let room = app.room(id: app.activeRoomId) {
+                    Section {
+                        Text(room.inviteCode)
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Theme.text)
+                        Text("Share this code so someone can join #\(room.name).")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    } header: {
+                        Text("Invite code").foregroundStyle(Theme.muted)
+                    }
+                    .listRowBackground(Theme.sidebar)
                 }
             }
             .listStyle(.plain)
@@ -66,23 +78,16 @@ struct PeopleView: View {
 struct MemberRow: View {
     let name: String
     let id: String
-    let online: Bool
     let isOwn: Bool
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack(alignment: .bottomTrailing) {
-                AvatarView(name: name, id: id, size: 38)
-                Circle()
-                    .fill(online ? Theme.success : Theme.muted)
-                    .frame(width: 10, height: 10)
-                    .overlay(Circle().stroke(Theme.sidebar, lineWidth: 2))
-            }
+            AvatarView(name: name, id: id, size: 38)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(Theme.text)
-                Text(isOwn ? "you" : (online ? "online" : "offline"))
+                Text(isOwn ? "you" : "member")
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.muted)
             }

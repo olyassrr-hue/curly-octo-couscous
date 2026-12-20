@@ -1,19 +1,21 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     let room: RoomSummary
 
     @EnvironmentObject private var app: AppState
     @State private var draft = ""
+    @State private var copied = false
     @FocusState private var composerFocused: Bool
 
     private var messages: [ChatMessage] {
         app.messages[room.id] ?? []
     }
 
-    private var members: [MemberSummary] {
-        let list = app.roomMembers(room.id)
-        return list.isEmpty ? [] : list
+    private var memberCount: Int {
+        let live = app.roomMembers(room.id).count
+        return live > 0 ? live : room.memberCount
     }
 
     private var syncColor: Color {
@@ -27,9 +29,6 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if let call = app.call, call.roomId == room.id {
-                CallBar(call: call)
-            }
             messageList
         }
         .background(Theme.chat)
@@ -38,14 +37,14 @@ struct ChatView: View {
                 text: $draft,
                 isFocused: $composerFocused,
                 placeholder: "Message #\(room.name)",
-                onSend: send,
-                onLoadOlder: { Task { await app.loadOlder(roomId: room.id) } }
+                onSend: send
             )
         }
         .toolbar(.hidden, for: .navigationBar)
         .task(id: room.id) {
             await app.open(roomId: room.id)
         }
+        .onDisappear { app.closeRoom() }
     }
 
     // MARK: - Header
@@ -53,15 +52,22 @@ struct ChatView: View {
     private var header: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(room.name)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if room.isPrivate {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Text(room.name)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                }
                 HStack(spacing: 5) {
                     Circle()
                         .fill(syncColor)
                         .frame(width: 6, height: 6)
-                    Text(detailLine)
+                    Text("\(app.syncPhase.label) · \(memberCount) member\(memberCount == 1 ? "" : "s")")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
@@ -70,11 +76,18 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
-            RoundIconButton(systemName: "phone.fill") {
-                Task { await app.startCall(in: room.id, video: false) }
-            }
-            RoundIconButton(systemName: "video.fill") {
-                Task { await app.startCall(in: room.id, video: true) }
+            Menu {
+                Button(copied ? "Code copied" : "Copy invite code") {
+                    UIPasteboard.general.string = room.inviteCode
+                    copied = true
+                }
+                Button("Refresh") { Task { await app.refreshRooms() } }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.composer, in: Circle())
             }
         }
         .padding(.horizontal, 14)
@@ -85,12 +98,6 @@ struct ChatView: View {
                 .fill(Theme.divider)
                 .frame(height: 1)
         }
-    }
-
-    private var detailLine: String {
-        let count = members.isEmpty ? Int(room.members) : members.count
-        let countText = count == 1 ? "1 member" : "\(count) members"
-        return "\(app.syncPhase.label) · \(countText)"
     }
 
     // MARK: - Message stream
@@ -121,6 +128,7 @@ struct ChatView: View {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         MessageRow(
                             message: message,
+                            isOwn: app.isOwn(message),
                             showHeader: showsHeader(at: index),
                             onRetry: { Task { await app.retry(message) } }
                         )
@@ -145,8 +153,8 @@ struct ChatView: View {
         guard index > 0 else { return true }
         let previous = messages[index - 1]
         let current = messages[index]
-        if previous.senderId != current.senderId { return true }
-        return current.timestampMs &- previous.timestampMs > 5 * 60 * 1000
+        if previous.authorId != current.authorId { return true }
+        return current.date.timeIntervalSince(previous.date) > 5 * 60
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
