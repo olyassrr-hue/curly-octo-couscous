@@ -1,5 +1,6 @@
 -- Relay database for Supabase.
--- Run this once in the Supabase dashboard: SQL Editor -> New query -> paste -> Run.
+-- First migration. Paste this file in the Supabase dashboard (SQL Editor) once,
+-- or run `npx supabase db push` for the hosted project.
 -- Safe to run again: every statement either replaces an object or does nothing.
 
 create extension if not exists pgcrypto;

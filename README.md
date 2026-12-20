@@ -18,7 +18,7 @@ type your name. Rooms and messages live in your own Supabase project.
 1. Go to [supabase.com](https://supabase.com) and sign in.
 2. Tap **New project**. Give it a name and a database password. Wait about 2 minutes.
 3. Open **SQL Editor**, tap **New query**, paste all of
-   [`supabase/schema.sql`](supabase/schema.sql) and tap **Run**. It must say `Success`.
+   [`supabase/migrations/20261220000000_init.sql`](supabase/migrations/20261220000000_init.sql) and tap **Run**. It must say `Success`.
 4. Open **Authentication**, then **Providers**, and turn on **Anonymous sign-ins**.
    The app needs this to make your user.
 5. Open **Project Settings**, then **API**. Copy two values:
@@ -80,7 +80,7 @@ ios/                           # native SwiftUI app
 │   └── Views/                 # tabs, rooms, chat, composer, people
 └── Frameworks/                # built librelay_core.a (git-ignored)
 
-supabase/schema.sql            # tables, views, invite-code functions, rules
+supabase/migrations/         # the database, as SQL files the CLI can push
 .github/workflows/ios.yml      # macOS build: Rust lib, archive, unsigned .ipa
 src-tauri/                     # optional desktop shell on the same core
 ```
@@ -94,7 +94,7 @@ src-tauri/                     # optional desktop shell on the same core
 - **Live updates:** the open room asks the engine for new rows every 3 seconds.
   That keeps the app small and needs no WebSocket code. Change the interval in
   `AppState.open(roomId:)`.
-- **Safety:** row level security in `supabase/schema.sql` means every person can
+- **Safety:** row level security in the first migration means every person can
   read only the rooms they belong to and the messages inside them.
 
 ### Engine methods (C ABI)

@@ -1,7 +1,7 @@
 //! Supabase transport: anonymous auth (`/auth/v1`) and PostgREST (`/rest/v1`).
 //!
 //! Every call is plain HTTPS. The anon public key is safe in the app; the row
-//! level security rules in `supabase/schema.sql` decide what a person can read.
+//! level security rules in `supabase/migrations` decide what a person can read.
 
 use std::time::Duration;
 
@@ -307,7 +307,26 @@ fn endpoint(base: &str, path: &str) -> String {
 
 fn describe(text: &str, status: u16) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
-        for key in ["message", "error_description", "error", "hint", "details"] {
+        match value.get("error_code").and_then(Value::as_str) {
+            Some("anonymous_provider_disabled") => {
+                return "Anonymous sign-ins are off in this Supabase project. Open Authentication, then Sign In / Providers, turn on Anonymous sign-ins, tap Save, and try again.".to_owned()
+            }
+            _ => {}
+        }
+        match value.get("code").and_then(Value::as_str) {
+            Some("PGRST205") => {
+                return "The database tables are missing. Run supabase/migrations/20261220000000_init.sql in the Supabase SQL Editor, then try again.".to_owned()
+            }
+            _ => {}
+        }
+        for key in [
+            "msg",
+            "message",
+            "error_description",
+            "error",
+            "hint",
+            "details",
+        ] {
             if let Some(found) = value.get(key).and_then(Value::as_str) {
                 if !found.is_empty() {
                     return found.to_owned();

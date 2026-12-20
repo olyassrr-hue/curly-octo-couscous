@@ -43,8 +43,8 @@ struct ConnectView: View {
                             .autocorrectionDisabled()
                     }
 
-                    field(title: "Anon public key") {
-                        SecureField("Paste the anon public key", text: $anonKey)
+                    field(title: "API key") {
+                        SecureField("Paste the publishable key", text: $anonKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
@@ -76,7 +76,7 @@ struct ConnectView: View {
                 .disabled(!canSubmit)
                 .buttonStyle(.plain)
 
-                Text("Both values are in your Supabase dashboard: Project Settings, then API. The anon public key is safe to use in an app.")
+                Text("The URL and the API key are already filled in. Change them only for a different Supabase project.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
             }

@@ -27,6 +27,13 @@ final class AppState: ObservableObject {
         static let displayName = "relay.displayName"
     }
 
+    /// The one project this build talks to. Both values are public: row level
+    /// security in the database decides what a person can read.
+    private enum Defaults {
+        static let projectURL = "https://ivdibqyywabamypkhgox.supabase.co"
+        static let publishableKey = "sb_publishable_LOVGjpwj2xq9RM0bq9atWQ_NQ80m3AH"
+    }
+
     init() {
         do {
             let bridge = try RelayCoreBridge(dataDirectory: Self.dataDirectory())
@@ -44,11 +51,13 @@ final class AppState: ObservableObject {
     // MARK: - Setup
 
     var savedProjectURL: String {
-        UserDefaults.standard.string(forKey: Storage.projectURL) ?? ""
+        let saved = UserDefaults.standard.string(forKey: Storage.projectURL) ?? ""
+        return saved.isEmpty ? Defaults.projectURL : saved
     }
 
     var savedAnonKey: String {
-        UserDefaults.standard.string(forKey: Storage.anonKey) ?? ""
+        let saved = UserDefaults.standard.string(forKey: Storage.anonKey) ?? ""
+        return saved.isEmpty ? Defaults.publishableKey : saved
     }
 
     var savedDisplayName: String {

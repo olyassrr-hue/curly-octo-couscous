@@ -27,3 +27,6 @@ DerivedData/
 .env
 .env.*
 !.env.example
+
+# Rust toolchain installed for local checks
+.toolchain/
