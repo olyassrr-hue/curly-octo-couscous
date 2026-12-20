@@ -45,6 +45,10 @@ pub(crate) struct Outgoing<'a> {
     pub media_kind: &'a str,
     pub media_path: Option<&'a str>,
     pub media_duration_ms: Option<i32>,
+    /// MIME type of the file, such as `image/jpeg`.
+    pub media_type: Option<&'a str>,
+    /// Name the file had on the phone.
+    pub media_name: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -129,6 +133,71 @@ impl Supabase {
 
         let value = self.execute_auth(request, "sign in with Apple").await?;
         parse_session(value)
+    }
+
+    /// Asks Supabase to mail a password-reset link to this address.
+    pub async fn send_recovery(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        email: &str,
+    ) -> Result<(), CoreError> {
+        let request = self
+            .http
+            .post(endpoint(project_url, "/auth/v1/recover"))
+            .header("apikey", anon_key)
+            .json(&json!({ "email": email }));
+
+        self.execute_empty(request, "send the reset link").await
+    }
+
+    /// Swaps the token inside the reset link for a session.
+    ///
+    /// `token_hash` comes from the current mail template. `token` comes from the
+    /// older one, and is also the 6-digit code some templates show.
+    pub async fn verify_recovery(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        email: &str,
+        token_hash: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<AuthTokens, CoreError> {
+        let request = self
+            .http
+            .post(endpoint(project_url, "/auth/v1/verify"))
+            .header("apikey", anon_key);
+        let request = match (token_hash, token) {
+            (Some(hash), _) => request.json(&json!({ "type": "recovery", "token_hash": hash })),
+            (None, Some(code))
+                if code.len() == 6 && code.chars().all(|digit| digit.is_ascii_digit()) =>
+            {
+                request.json(&json!({ "type": "recovery", "email": email, "token": code }))
+            }
+            (None, Some(value)) => request.query(&[("type", "recovery"), ("token", value)]),
+            (None, None) => return Err(CoreError::invalid("Paste the link from the email first.")),
+        };
+
+        let value = self.execute_auth(request, "check the reset link").await?;
+        parse_session(value)
+    }
+
+    /// Sets a new password for the person the token belongs to.
+    pub async fn update_password(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        access_token: &str,
+        password: &str,
+    ) -> Result<(), CoreError> {
+        let request = self
+            .http
+            .put(endpoint(project_url, "/auth/v1/user"))
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&json!({ "password": password }));
+
+        self.execute_empty(request, "save the new password").await
     }
 
     /// Swaps the refresh token for a fresh access token.
@@ -246,7 +315,8 @@ impl Supabase {
             ]);
 
         let value = self.execute(request, "load messages").await?;
-        let mut rows: Vec<MessageRow> = serde_json::from_value(value)?;
+        // One odd row must not hide the rest of the room.
+        let mut rows = read_rows(value);
         rows.reverse();
         Ok(rows.into_iter().map(MessageRow::into_message).collect())
     }
@@ -261,7 +331,9 @@ impl Supabase {
         client_msg_id: &str,
         draft: &Outgoing<'_>,
     ) -> Result<Message, CoreError> {
-        let payload = json!({
+        // Name, format and kind all go with the row, so another phone can draw
+        // the file without guessing.
+        let mut payload = json!({
             "room_id": room_id,
             "author_id": author_id,
             "author_name": author_name,
@@ -271,6 +343,33 @@ impl Supabase {
             "media_path": draft.media_path,
             "media_duration_ms": draft.media_duration_ms,
         });
+        let mut extra: Vec<&str> = Vec::new();
+        if let Some(value) = draft.media_type {
+            payload["media_type"] = json!(value);
+            extra.push("media_type");
+        }
+        if let Some(value) = draft.media_name {
+            payload["media_name"] = json!(value);
+            extra.push("media_name");
+        }
+
+        match self.post_row(conn, &payload).await {
+            // A database made before the extra columns existed rejects them.
+            // Post the same message without them rather than lose it.
+            Err(error) if !extra.is_empty() && names_unknown_column(&error) => {
+                if let Some(map) = payload.as_object_mut() {
+                    for key in &extra {
+                        map.remove(*key);
+                    }
+                }
+                self.post_row(conn, &payload).await
+            }
+            other => other,
+        }
+    }
+
+    /// Posts one message row and reads the saved row back.
+    async fn post_row(&self, conn: &Conn, payload: &Value) -> Result<Message, CoreError> {
         let request = self
             .authorize(
                 self.http
@@ -278,11 +377,11 @@ impl Supabase {
                 conn,
             )
             .header("Prefer", "return=representation")
-            .json(&payload);
+            .json(payload);
 
         let value = self.execute(request, "send the message").await?;
-        let rows: Vec<MessageRow> = serde_json::from_value(value)?;
-        rows.into_iter()
+        read_rows(value)
+            .into_iter()
             .next()
             .map(MessageRow::into_message)
             .ok_or_else(|| CoreError::server("Supabase saved the message but did not return it."))
@@ -418,6 +517,24 @@ impl Supabase {
         )))
     }
 
+    /// Runs a call that answers with no useful body.
+    async fn execute_empty(
+        &self,
+        request: reqwest::RequestBuilder,
+        action: &str,
+    ) -> Result<(), CoreError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| CoreError::network(format!("Could not {action}: {error}")))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(auth_error(&text, status.as_u16()))
+    }
+
     /// Like [`Self::execute`], but keeps the Supabase error code so the caller
     /// can tell a wrong password from a missing account.
     async fn execute_auth(
@@ -483,6 +600,9 @@ fn describe(text: &str, status: u16) -> String {
             }
             Some("email_address_invalid") => {
                 return "Supabase rejected that email address. Type a real address, for example ada@example.com.".to_owned()
+            }
+            Some("otp_expired") => {
+                return "That link is old or already used. Ask for a new link and try again.".to_owned()
             }
             Some("provider_disabled") | Some("oauth_provider_not_supported") => {
                 return "Apple sign-in is off in this Supabase project. Open Authentication, then Sign In / Providers, turn on Apple, tap Save, and try again.".to_owned()
@@ -594,15 +714,23 @@ impl RoomRow {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// One row of the `messages` table. Every field is optional on purpose: a row
+/// from an older database, or one odd value, must not drop the whole room.
+#[derive(Debug, Default, Deserialize)]
 struct MessageRow {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     client_msg_id: String,
+    #[serde(default)]
     room_id: String,
+    #[serde(default)]
     author_id: String,
+    #[serde(default)]
     author_name: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
     created_at: String,
     #[serde(default)]
     media_kind: Option<String>,
@@ -610,24 +738,66 @@ struct MessageRow {
     media_path: Option<String>,
     #[serde(default)]
     media_duration_ms: Option<i32>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    media_name: Option<String>,
+    #[serde(default)]
+    media_url: Option<String>,
 }
 
 impl MessageRow {
     fn into_message(self) -> Message {
+        let client_msg_id = if self.client_msg_id.trim().is_empty() {
+            self.id.clone()
+        } else {
+            self.client_msg_id
+        };
         Message {
             id: self.id,
-            client_msg_id: self.client_msg_id,
+            client_msg_id,
             room_id: self.room_id,
             author_id: self.author_id,
-            author_name: self.author_name,
+            author_name: if self.author_name.trim().is_empty() {
+                "Someone".to_owned()
+            } else {
+                self.author_name
+            },
             body: self.body,
             created_at: self.created_at,
             send_state: SendState::Sent,
-            media_kind: self.media_kind.unwrap_or_else(|| "text".to_owned()),
-            media_path: self.media_path,
+            media_kind: self
+                .media_kind
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "text".to_owned()),
+            media_path: self.media_path.filter(|value| !value.trim().is_empty()),
             media_duration_ms: self.media_duration_ms,
+            media_type: self.media_type.filter(|value| !value.trim().is_empty()),
+            media_name: self.media_name.filter(|value| !value.trim().is_empty()),
+            media_url: self.media_url.filter(|value| !value.trim().is_empty()),
         }
     }
+}
+
+/// Reads the rows Supabase answered with. A row that cannot be read is
+/// skipped, so one bad row never blanks the room.
+fn read_rows(value: Value) -> Vec<MessageRow> {
+    let list = match value {
+        Value::Array(items) => items,
+        Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    list.into_iter()
+        .filter_map(|row| serde_json::from_value::<MessageRow>(row).ok())
+        .filter(|row| !row.id.trim().is_empty())
+        .collect()
+}
+
+/// True when Supabase refused a column the table does not have.
+fn names_unknown_column(error: &CoreError) -> bool {
+    let text = error.to_string().to_lowercase();
+    (text.contains("media_type") || text.contains("media_name") || text.contains("pgrst204"))
+        && (text.contains("column") || text.contains("schema"))
 }
 
 #[derive(Debug, Deserialize)]

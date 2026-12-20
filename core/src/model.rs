@@ -117,6 +117,15 @@ pub struct Message {
     pub media_path: Option<String>,
     #[serde(default)]
     pub media_duration_ms: Option<i32>,
+    /// MIME type of the file, such as `image/jpeg` or `audio/mp4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// Name the file had on the phone, such as `photo.jpg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_name: Option<String>,
+    /// Ready link to the file, when the database keeps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_url: Option<String>,
 }
 
 fn default_media_kind() -> String {

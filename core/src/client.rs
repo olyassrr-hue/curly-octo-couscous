@@ -51,6 +51,29 @@ pub struct AppleSignInRequest {
     pub display_name: String,
 }
 
+/// What the app sends to `requestPasswordReset`: the project and the address.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordResetRequest {
+    pub project_url: String,
+    pub anon_key: String,
+    pub email: String,
+}
+
+/// What the app sends to `resetPassword`: the link from the mail and the new
+/// password.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordUpdateRequest {
+    pub project_url: String,
+    pub anon_key: String,
+    pub email: String,
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub password: String,
+}
+
 /// The engine. Cheap to clone: all state lives behind an `Arc`.
 #[derive(Clone)]
 pub struct Core {
@@ -254,6 +277,104 @@ impl Core {
                 (true, None) => "Me".to_owned(),
             }
         };
+
+        let mut session = self.inner.session.lock().await;
+        let same_project = session.project_url == project_url && session.anon_key == anon_key;
+        if !same_project {
+            session.access_token.clear();
+            session.refresh_token.clear();
+            session.user_id.clear();
+        }
+        session.project_url = project_url;
+        session.anon_key = anon_key;
+        session.display_name = display_name;
+        session.user_id = user_id;
+        session.access_token = tokens.access_token;
+        session.refresh_token = tokens.refresh_token;
+
+        let info = self.complete(&mut session).await?;
+        drop(session);
+        Ok(self.announce(info).await)
+    }
+
+    /// Asks Supabase to mail a reset link. The answer is the same for a known
+    /// and an unknown address, so this never tells anyone who has an account.
+    pub async fn request_password_reset(
+        &self,
+        request: PasswordResetRequest,
+    ) -> Result<bool, CoreError> {
+        let project_url = normalize_url(&request.project_url)?;
+        let anon_key = check_key(&request.anon_key)?;
+        let email = check_email(&request.email)?;
+        self.inner
+            .http
+            .send_recovery(&project_url, &anon_key, &email)
+            .await?;
+        Ok(true)
+    }
+
+    /// Reads the token out of the link Supabase mailed, swaps it for a session,
+    /// sets the new password and signs in.
+    pub async fn reset_password(
+        &self,
+        request: PasswordUpdateRequest,
+    ) -> Result<SessionInfo, CoreError> {
+        let project_url = normalize_url(&request.project_url)?;
+        let anon_key = check_key(&request.anon_key)?;
+        let email = check_email(&request.email)?;
+        let password = request.password.trim();
+        if password.chars().count() < 6 {
+            return Err(CoreError::invalid(
+                "Use a password with at least 6 characters.",
+            ));
+        }
+        if password.chars().count() > 72 {
+            return Err(CoreError::invalid(
+                "Use a password shorter than 72 characters.",
+            ));
+        }
+
+        let link = request.link.trim();
+        if link.is_empty() {
+            return Err(CoreError::invalid("Paste the link from the email first."));
+        }
+        let (token_hash, token) = read_recovery_link(link);
+        if token_hash.is_none() && token.is_none() {
+            return Err(CoreError::invalid(
+                "That is not the link from the email. Copy the whole link and try again.",
+            ));
+        }
+
+        let tokens = self
+            .inner
+            .http
+            .verify_recovery(
+                &project_url,
+                &anon_key,
+                &email,
+                token_hash.as_deref(),
+                token.as_deref(),
+            )
+            .await?;
+        if tokens.access_token.is_empty() {
+            return Err(CoreError::invalid(
+                "Supabase did not accept that link. Ask for a new link and try again.",
+            ));
+        }
+        self.inner
+            .http
+            .update_password(&project_url, &anon_key, &tokens.access_token, password)
+            .await?;
+
+        let Some(user_id) = tokens.user_id.clone() else {
+            return Err(CoreError::server("Supabase did not return a user id."));
+        };
+        let display_name = tokens
+            .display_name
+            .as_deref()
+            .map(truncate_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| display_name_for("", &email));
 
         let mut session = self.inner.session.lock().await;
         let same_project = session.project_url == project_url && session.anon_key == anon_key;
@@ -545,7 +666,7 @@ impl Core {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(CoreError::invalid("That message is too long."));
         }
-        self.send_entry(room_id, body, MediaKind::Text, None, None)
+        self.send_entry(room_id, body, MediaKind::Text, None, None, None, None)
             .await
     }
 
@@ -558,6 +679,7 @@ impl Core {
         file_path: &str,
         content_type: &str,
         duration_ms: Option<i32>,
+        media_name: Option<&str>,
     ) -> Result<Message, CoreError> {
         let kind = match kind.trim().to_lowercase().as_str() {
             "image" => MediaKind::Image,
@@ -586,12 +708,20 @@ impl Core {
         }
 
         let bytes = std::fs::read(path)?;
+        let extension = extension_for(content_type);
+        // The row keeps a file name that names the format, so a phone that
+        // reads the row later can tell a picture from a voice note.
+        let file_name = media_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| truncate_name(value))
+            .unwrap_or_else(|| format!("relay.{extension}"));
         let object_path = format!(
             "{}/{}/{}.{}",
             session.user_id,
             room_id,
             uuid::Uuid::new_v4(),
-            extension_for(content_type)
+            extension
         );
         let conn = Conn {
             project_url: session.project_url.clone(),
@@ -601,8 +731,16 @@ impl Core {
         self.upload_file(&conn, &object_path, bytes, content_type)
             .await?;
 
-        self.send_entry(room_id, "", kind, Some(object_path), duration_ms)
-            .await
+        self.send_entry(
+            room_id,
+            "",
+            kind,
+            Some(object_path),
+            duration_ms,
+            Some(content_type.to_owned()),
+            Some(file_name),
+        )
+        .await
     }
 
     /// A short-lived link to one stored file, so the app can draw it or play
@@ -628,6 +766,8 @@ impl Core {
         kind: MediaKind,
         media_path: Option<String>,
         duration_ms: Option<i32>,
+        media_type: Option<String>,
+        media_name: Option<String>,
     ) -> Result<Message, CoreError> {
         let session = self.inner.session.lock().await.clone();
         if session.access_token.is_empty() || session.user_id.is_empty() {
@@ -647,6 +787,9 @@ impl Core {
             media_kind: kind.as_str().to_owned(),
             media_path: media_path.clone(),
             media_duration_ms: duration_ms,
+            media_type: media_type.clone(),
+            media_name: media_name.clone(),
+            media_url: None,
         };
         self.cache_message(local);
         self.emit_timeline(room_id);
@@ -659,6 +802,8 @@ impl Core {
                 kind,
                 media_path.as_deref(),
                 duration_ms,
+                media_type.as_deref(),
+                media_name.as_deref(),
                 &client_msg_id,
             )
             .await
@@ -720,6 +865,8 @@ impl Core {
                 kind,
                 existing.media_path.as_deref(),
                 existing.media_duration_ms,
+                existing.media_type.as_deref(),
+                existing.media_name.as_deref(),
                 client_msg_id,
             )
             .await
@@ -845,6 +992,8 @@ impl Core {
         kind: MediaKind,
         media_path: Option<&str>,
         duration_ms: Option<i32>,
+        media_type: Option<&str>,
+        media_name: Option<&str>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
         let conn = Conn {
@@ -861,6 +1010,8 @@ impl Core {
                 kind,
                 media_path,
                 duration_ms,
+                media_type,
+                media_name,
                 client_msg_id,
             )
             .await
@@ -875,6 +1026,8 @@ impl Core {
                     kind,
                     media_path,
                     duration_ms,
+                    media_type,
+                    media_name,
                     client_msg_id,
                 )
                 .await
@@ -893,6 +1046,8 @@ impl Core {
         kind: MediaKind,
         media_path: Option<&str>,
         duration_ms: Option<i32>,
+        media_type: Option<&str>,
+        media_name: Option<&str>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
         let draft = Outgoing {
@@ -900,6 +1055,8 @@ impl Core {
             media_kind: kind.as_str(),
             media_path,
             media_duration_ms: duration_ms,
+            media_type,
+            media_name,
         };
         self.inner
             .http
@@ -1055,6 +1212,45 @@ fn needs_confirmation() -> CoreError {
     CoreError::invalid(
         "Check your email. Supabase sent a link to that address. Open the link, then sign in again.",
     )
+}
+
+/// Reads the reset token out of the link Supabase mailed. It also accepts the
+/// bare token, or the 6-digit code some templates show.
+fn read_recovery_link(text: &str) -> (Option<String>, Option<String>) {
+    let value = text
+        .trim()
+        .trim_matches(|letter| matches!(letter, '"' | '\'' | '<' | '>' | ' '));
+    if value.is_empty() {
+        return (None, None);
+    }
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    for part in value.split(|letter| matches!(letter, '?' | '#' | '&')) {
+        if let Some((key, found)) = part.split_once('=') {
+            let key = key.trim();
+            if matches!(key, "token_hash" | "token" | "type") {
+                params.insert(key.to_owned(), found.trim().to_owned());
+            }
+        }
+    }
+    let token_hash = params
+        .remove("token_hash")
+        .filter(|found| !found.is_empty());
+    let token = params.remove("token").filter(|found| !found.is_empty());
+    if token_hash.is_some() || token.is_some() {
+        return (token_hash, token);
+    }
+
+    // A bare value: the token, or the code from the mail.
+    if !value.contains(char::is_whitespace) && !value.contains('/') {
+        if value.len() == 6 && value.chars().all(|digit| digit.is_ascii_digit()) {
+            return (None, Some(value.to_owned()));
+        }
+        if value.len() >= 20 {
+            return (None, Some(value.to_owned()));
+        }
+    }
+    (None, None)
 }
 
 fn check_email(text: &str) -> Result<String, CoreError> {

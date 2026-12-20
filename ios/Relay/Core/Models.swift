@@ -70,12 +70,48 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var mediaKind: String = MediaKind.text.rawValue
     var mediaPath: String?
     var mediaDurationMs: Int?
+    /// MIME type, such as `image/jpeg`. Older rows have none.
+    var mediaType: String?
+    /// File name on the sender's phone. Older rows have none.
+    var mediaName: String?
+    /// A ready link, when the row carries one.
+    var mediaUrl: String?
+
+    private static let imageEndings = [".jpg", ".jpeg", ".png", ".heic", ".webp"]
+    private static let audioEndings = [".m4a", ".mp4", ".aac", ".caf", ".wav"]
 
     var date: Date { RelayDate.parse(createdAt) ?? .distantPast }
-    var kind: MediaKind { MediaKind(rawValue: mediaKind) ?? .text }
 
-    var isImage: Bool { kind == .image && mediaPath != nil }
-    var isAudio: Bool { kind == .audio && mediaPath != nil }
+    /// Path inside the storage bucket, when the row has one.
+    var mediaFile: String? {
+        guard let path = mediaPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return nil }
+        return path
+    }
+
+    /// What the row carries. When `media_kind` is missing or says `text` but a
+    /// file is there, the MIME type and the file name decide.
+    var kind: MediaKind {
+        let stated = MediaKind(rawValue: mediaKind.trimmingCharacters(in: .whitespaces).lowercased())
+        if let stated, stated != .text { return stated }
+        guard let file = mediaFile else { return stated ?? .text }
+        let type = (mediaType ?? "").lowercased()
+        let name = (mediaName ?? file).lowercased()
+        if type.hasPrefix("image/") || Self.imageEndings.contains(where: name.hasSuffix) {
+            return .image
+        }
+        if type.hasPrefix("audio/") || Self.audioEndings.contains(where: name.hasSuffix) {
+            return .audio
+        }
+        return stated ?? .text
+    }
+
+    var isImage: Bool { kind == .image && mediaFile != nil }
+    var isAudio: Bool { kind == .audio && mediaFile != nil }
+    /// A row points at a file, but nothing says what kind it is.
+    var isUnknownFile: Bool { kind == .text && mediaFile != nil }
+
+    /// Shown at once from the row, before any file is fetched.
     var durationText: String {
         let seconds = max(0, (mediaDurationMs ?? 0) / 1000)
         return String(format: "%d:%02d", seconds / 60, seconds % 60)

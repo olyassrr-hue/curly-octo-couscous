@@ -296,12 +296,56 @@ final class AppState: ObservableObject {
         guard let bridge else { return nil }
         do {
             let text: String = try await bridge.request("mediaUrl", ["mediaPath": path])
-            guard let url = URL(string: text) else { return nil }
+            guard let url = Self.absoluteLink(text, projectURL: savedProjectURL) else {
+                return nil
+            }
             signedLinks[path] = (url, Date().addingTimeInterval(3000))
             return url
         } catch {
             return nil
         }
+    }
+
+    /// The link for one message: the ready link on the row when there is one,
+    /// else a short-lived link, else the plain storage path of the project.
+    func mediaURL(for message: ChatMessage) async -> URL? {
+        if let direct = Self.absoluteLink(message.mediaUrl, projectURL: savedProjectURL) {
+            return direct
+        }
+        guard let path = message.mediaFile else { return nil }
+        if let signed = await mediaURL(path) {
+            return signed
+        }
+        return Self.storageLink(projectURL: savedProjectURL, path: path)
+    }
+
+    /// Reads a link the row or the core sent. A relative path gets the project
+    /// address in front of it. Nothing here force-unwraps.
+    private static func absoluteLink(_ text: String?, projectURL: String) -> URL? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        guard trimmed.hasPrefix("/") else { return nil }
+        return URL(string: projectURL.trimmingCharacters(in: .whitespacesAndNewlines) + trimmed)
+    }
+
+    /// Last try: the object path inside the private bucket, with each part of
+    /// the path escaped. The phone may still be refused, and then the row shows
+    /// a retry card instead of ending the app.
+    private static func storageLink(projectURL: String, path: String) -> URL? {
+        let base = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+        let escaped = path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { part in
+                part.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
+            }
+            .joined(separator: "/")
+        guard !escaped.isEmpty else { return nil }
+        return URL(string: "\(base)/storage/v1/object/authenticated/chat-media/\(escaped)")
     }
 
     /// Writes the picture to a temporary file, lets the core upload it and
@@ -330,6 +374,7 @@ final class AppState: ObservableObject {
                 "kind": MediaKind.image.rawValue,
                 "filePath": url.path,
                 "contentType": "image/jpeg",
+                "mediaName": url.lastPathComponent,
             ])
             merge(message, into: roomId)
         } catch {
@@ -348,6 +393,7 @@ final class AppState: ObservableObject {
                 "filePath": fileURL.path,
                 "contentType": "audio/mp4",
                 "durationMs": durationMs,
+                "mediaName": fileURL.lastPathComponent,
             ])
             merge(message, into: roomId)
         } catch {

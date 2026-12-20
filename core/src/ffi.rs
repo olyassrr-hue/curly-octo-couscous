@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
 use crate::{
-    client::{AppleSignInRequest, SignInRequest},
+    client::{AppleSignInRequest, PasswordResetRequest, PasswordUpdateRequest, SignInRequest},
     error::CoreError,
     model::CreateRoomRequest,
     Core, PROTOCOL_VERSION,
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn relay_string_free(value: *mut c_char) {
 /// Protocol version understood by this core.
 #[no_mangle]
 pub extern "C" fn relay_core_version() -> *const c_char {
-    const VERSION: &str = "4\0";
+    const VERSION: &str = "5\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -197,6 +197,14 @@ impl RelayCore {
                     core.sign_out().await?;
                     Ok(json!(null))
                 }
+                "requestPasswordReset" => {
+                    let request: PasswordResetRequest = serde_json::from_value(args.clone())?;
+                    to_value(core.request_password_reset(request).await?)
+                }
+                "resetPassword" => {
+                    let request: PasswordUpdateRequest = serde_json::from_value(args.clone())?;
+                    to_value(core.reset_password(request).await?)
+                }
                 "rooms" => to_value(core.rooms()),
                 "refreshRooms" => to_value(core.refresh_rooms().await?),
                 "createRoom" => {
@@ -238,9 +246,17 @@ impl RelayCore {
                         .get("durationMs")
                         .and_then(Value::as_i64)
                         .map(|value| value as i32);
+                    let media_name = args.get("mediaName").and_then(Value::as_str);
                     to_value(
-                        core.send_media(&room_id, &kind, &file_path, &content_type, duration_ms)
-                            .await?,
+                        core.send_media(
+                            &room_id,
+                            &kind,
+                            &file_path,
+                            &content_type,
+                            duration_ms,
+                            media_name,
+                        )
+                        .await?,
                     )
                 }
                 "mediaUrl" => {

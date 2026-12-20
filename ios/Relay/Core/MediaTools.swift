@@ -105,6 +105,7 @@ struct RemoteImage: View {
 
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var attempt = 0
 
     var body: some View {
         ZStack {
@@ -113,14 +114,24 @@ struct RemoteImage: View {
                     .resizable()
                     .scaledToFit()
             } else if failed {
-                Label("Picture did not load", systemImage: "photo")
-                    .font(.system(size: 12))
+                // The card is a button, so a second try costs one tap.
+                Button {
+                    attempt += 1
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("Tap to retry")
+                            .font(.system(size: 11))
+                    }
                     .foregroundStyle(Theme.muted)
+                }
+                .buttonStyle(.plain)
             } else {
                 ProgressView().tint(Theme.muted)
             }
         }
-        .task(id: url) {
+        .task(id: "\(url?.absoluteString ?? "none")#\(attempt)") {
             await load()
         }
     }
@@ -128,7 +139,10 @@ struct RemoteImage: View {
     private func load() async {
         image = nil
         failed = false
-        guard let url else { return }
+        guard let url else {
+            // The row has no link yet. Keep the spinner rather than fail.
+            return
+        }
         do {
             let (data, response) = try await URLSession.shared.data(from: url)
             try Task.checkCancellation()
@@ -301,46 +315,123 @@ final class VoiceRecorder: ObservableObject {
     }
 }
 
-/// Plays one voice note at a time. It streams from the short-lived link, so a
-/// long note starts at once.
+/// Plays one voice note at a time.
+///
+/// Nothing is fetched and no player is made until the person taps. Every step
+/// can fail, and a failure becomes a short label on the row. None of the work
+/// is forced, so a bad link or a bad file cannot end the app.
 @MainActor
 final class VoicePlayer: ObservableObject {
-    @Published private(set) var playingPath: String?
+    enum Phase: Equatable {
+        case idle
+        case loading
+        case playing
+        case failed(String)
+    }
 
-    private var player: AVPlayer?
-    private var endObserver: NSObjectProtocol?
+    /// The note that holds the player, or nil when nothing plays.
+    @Published private(set) var path: String?
+    @Published private(set) var phase: Phase = .idle
 
-    func toggle(path: String, url: URL) {
-        if playingPath == path {
+    private var player: AVAudioPlayer?
+    private var loadTask: Task<Void, Never>?
+    private var ticker: Timer?
+
+    /// Starts the note, or stops it when it is the one that plays. `urlProvider`
+    /// runs on the first tap only.
+    func toggle(path: String, urlProvider: @escaping @MainActor () async -> URL?) {
+        if self.path == path, phase == .loading || phase == .playing {
             stop()
             return
         }
         stop()
-        let item = AVPlayerItem(url: url)
-        let player = AVPlayer(playerItem: item)
-        self.player = player
-        playingPath = path
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.stop()
+        self.path = path
+        phase = .loading
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            let url = await urlProvider()
+            guard !Task.isCancelled else { return }
+            guard let url else {
+                self.fail("Could not reach the file.")
+                return
+            }
+            do {
+                let (data, response) = try await URLSession.shared.data(from: url)
+                try Task.checkCancellation()
+                if let http = response as? HTTPURLResponse,
+                   !(200..<300).contains(http.statusCode) {
+                    self.fail("The server refused the voice note.")
+                    return
+                }
+                guard !data.isEmpty else {
+                    self.fail("The voice note is empty.")
+                    return
+                }
+                try self.start(data: data)
+            } catch is CancellationError {
+                // The person stopped it. Nothing to show.
+            } catch {
+                self.fail("Could not play this voice note.")
             }
         }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        player.play()
+    }
+
+    private func start(data: Data) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default)
+        try session.setActive(true)
+        let player = try AVAudioPlayer(data: data)
+        player.prepareToPlay()
+        guard player.play() else {
+            throw VoicePlayerError.couldNotStart
+        }
+        self.player = player
+        phase = .playing
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkEnded()
+            }
+        }
+    }
+
+    private func checkEnded() {
+        guard let player else { return }
+        if !player.isPlaying {
+            stop()
+        }
+    }
+
+    /// Keeps the row, so the reason shows next to the note.
+    private func fail(_ text: String) {
+        player?.stop()
+        player = nil
+        ticker?.invalidate()
+        ticker = nil
+        phase = .failed(text)
     }
 
     func stop() {
-        player?.pause()
+        loadTask?.cancel()
+        loadTask = nil
+        player?.stop()
         player = nil
-        playingPath = nil
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-            self.endObserver = nil
+        ticker?.invalidate()
+        ticker = nil
+        phase = .idle
+        path = nil
+        try? AVAudioSession.sharedInstance().setActive(
+            false,
+            options: .notifyOthersOnDeactivation
+        )
+    }
+}
+
+enum VoicePlayerError: LocalizedError {
+    case couldNotStart
+
+    var errorDescription: String? {
+        switch self {
+        case .couldNotStart: return "The voice note did not start."
         }
     }
 }
