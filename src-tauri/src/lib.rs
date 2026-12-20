@@ -18,13 +18,6 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let core = Core::new(data_dir)?;
 
-            // Restore a saved token session, then open the live socket.
-            if let Ok(session) = tauri::async_runtime::block_on(core.bootstrap()) {
-                if session.authenticated {
-                    core.connect();
-                }
-            }
-
             // Forward typed core events to the webview on `core://event`.
             let mut events = core.subscribe();
             let handle = app.handle().clone();
@@ -54,12 +47,9 @@ pub fn run() {
             commands::join_room,
             commands::open_room,
             commands::load_older,
+            commands::members,
             commands::send_message,
             commands::retry_message,
-            commands::send_typing,
-            commands::start_call,
-            commands::call_action,
-            commands::call_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Relay");

@@ -5,15 +5,18 @@ use std::fmt::Display;
 pub enum CoreError {
     #[error("You are not signed in.")]
     NotAuthenticated,
-    #[error("Set a server address first.")]
+    #[error("Set the Supabase project first.")]
     NotConfigured,
+    /// The access token expired. The core refreshes it and tries again.
+    #[error("The Supabase token expired.")]
+    Unauthorized,
     #[error("Room not found: {0}")]
     RoomNotFound(String),
     #[error("Invalid input: {0}")]
     InvalidInput(String),
     #[error("Network error: {0}")]
     Network(String),
-    #[error("Server error: {0}")]
+    #[error("Supabase error: {0}")]
     Server(String),
     #[error("Storage error: {0}")]
     Storage(String),
@@ -24,15 +27,15 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    pub(crate) fn invalid(message: impl Display) -> Self {
+        Self::InvalidInput(message.to_string())
+    }
+
     pub(crate) fn network(error: impl Display) -> Self {
         Self::Network(error.to_string())
     }
 
     pub(crate) fn server(error: impl Display) -> Self {
         Self::Server(error.to_string())
-    }
-
-    pub(crate) fn storage(error: impl Display) -> Self {
-        Self::Storage(error.to_string())
     }
 }

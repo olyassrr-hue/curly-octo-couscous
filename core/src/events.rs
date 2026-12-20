@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    CallSignal, CallState, MemberSummary, Message, RoomSummary, SessionInfo, SyncPhase,
-};
+use crate::model::{MemberSummary, Message, RoomSummary, SessionInfo, SyncPhase};
 
 /// Typed events pushed from the core to the host UI.
 ///
@@ -28,17 +26,6 @@ pub enum CoreEvent {
     MembersUpdated {
         room_id: String,
         members: Vec<MemberSummary>,
-    },
-    Typing {
-        room_id: String,
-        users: Vec<MemberSummary>,
-    },
-    CallUpdated {
-        call: Option<CallState>,
-    },
-    /// Raw signaling for WebRTC (SDP offer/answer, ICE candidate).
-    CallSignalReceived {
-        signal: CallSignal,
     },
     Error {
         message: String,

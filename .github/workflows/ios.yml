@@ -1,16 +1,18 @@
 name: iOS unsigned build
 
-# Builds the SwiftUI app on a GitHub macOS runner with signing turned off, and
-# uploads an unsigned .ipa that can be signed on the iPhone with KSign.
-#
-# There is no Rust step any more: the app talks to Supabase over HTTPS.
+# Builds the Rust core for aarch64-apple-ios, generates the Xcode project and
+# archives the SwiftUI app with signing off. Uploads an unsigned .ipa that can
+# be signed on the iPhone with KSign.
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
+      - "core/**"
       - "ios/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/ios.yml"
 
 concurrency:
@@ -20,18 +22,41 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     name: Build unsigned iOS app (arm64)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Install Rust with the aarch64-apple-ios target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: ios-aarch64-apple-ios
+
+      - name: Build Rust core static library
+        run: cargo build --release -p relay-core --target aarch64-apple-ios
+
+      - name: Copy the static library
+        run: |
+          set -euo pipefail
+          mkdir -p ios/Frameworks
+          LIB="target/aarch64-apple-ios/release/librelay_core.a"
+          test -f "$LIB"
+          cp "$LIB" ios/Frameworks/librelay_core.a
+          lipo -info ios/Frameworks/librelay_core.a
 
       - name: Generate the Xcode project (XcodeGen)
         run: |

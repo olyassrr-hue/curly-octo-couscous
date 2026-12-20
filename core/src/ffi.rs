@@ -9,10 +9,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
 use crate::{
-    client::SignInRequest,
-    error::CoreError,
-    model::{CallAction, CallSignal, CallSignalKind, CreateRoomRequest},
-    Core, PROTOCOL_VERSION,
+    client::SignInRequest, error::CoreError, model::CreateRoomRequest, Core, PROTOCOL_VERSION,
 };
 
 /// C callback signature used by the Swift wrapper.
@@ -49,13 +46,13 @@ pub unsafe extern "C" fn relay_core_new(
 ) -> *mut RelayCore {
     let built = (|| -> Result<RelayCore, CoreError> {
         let dir = read_c_string(data_dir)
-            .ok_or_else(|| CoreError::InvalidInput("A data directory is required.".to_owned()))?;
+            .ok_or_else(|| CoreError::invalid("A data directory is required."))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .map_err(CoreError::Io)?;
-        let core = Core::new(dir)?;
+        let core = Core::new(dir.into())?;
         Ok(RelayCore {
             core,
             runtime,
@@ -93,7 +90,7 @@ pub unsafe extern "C" fn relay_string_free(value: *mut c_char) {
 /// Protocol version understood by this core.
 #[no_mangle]
 pub extern "C" fn relay_core_version() -> *const c_char {
-    const VERSION: &str = "1\0";
+    const VERSION: &str = "2\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -180,8 +177,9 @@ impl RelayCore {
             match method {
                 "bootstrap" => to_value(core.bootstrap().await),
                 "configure" => {
-                    let server_url = string_arg(&args, "serverUrl")?;
-                    to_value(core.configure(&server_url).await?)
+                    let project_url = string_arg(&args, "projectUrl")?;
+                    let anon_key = string_arg(&args, "anonKey")?;
+                    to_value(core.configure(&project_url, &anon_key).await?)
                 }
                 "session" => to_value(core.session().await),
                 "signIn" => {
@@ -192,11 +190,7 @@ impl RelayCore {
                     core.sign_out().await?;
                     Ok(json!(null))
                 }
-                "connect" => {
-                    core.connect();
-                    Ok(json!(true))
-                }
-                "rooms" => to_value(core.rooms().await),
+                "rooms" => to_value(core.rooms()),
                 "refreshRooms" => to_value(core.refresh_rooms().await?),
                 "createRoom" => {
                     let request: CreateRoomRequest = serde_json::from_value(args.clone())?;
@@ -216,55 +210,20 @@ impl RelayCore {
                 }
                 "members" => {
                     let room_id = string_arg(&args, "roomId")?;
-                    to_value(core.members(&room_id).await)
+                    to_value(core.members(&room_id))
                 }
                 "sendMessage" => {
                     let room_id = string_arg(&args, "roomId")?;
                     let body = string_arg(&args, "body")?;
-                    let reply_to = optional_string(&args, "replyTo");
-                    to_value(
-                        core.send_message(&room_id, &body, reply_to.as_deref())
-                            .await?,
-                    )
+                    to_value(core.send_message(&room_id, &body).await?)
                 }
                 "retryMessage" => {
                     let room_id = string_arg(&args, "roomId")?;
                     let client_msg_id = string_arg(&args, "clientMsgId")?;
                     to_value(core.retry_message(&room_id, &client_msg_id).await?)
                 }
-                "sendTyping" => {
-                    let room_id = string_arg(&args, "roomId")?;
-                    let typing = bool_arg(&args, "typing", true);
-                    core.send_typing(&room_id, typing).await;
-                    Ok(json!(true))
-                }
-                "callState" => to_value(core.call_state().await),
-                "startCall" => {
-                    let room_id = string_arg(&args, "roomId")?;
-                    let video = bool_arg(&args, "video", false);
-                    to_value(core.start_call(&room_id, video).await?)
-                }
-                "callAction" => {
-                    let call_id = optional_string(&args, "callId").unwrap_or_default();
-                    let action: CallAction =
-                        serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null))?;
-                    to_value(core.apply_call_action(&call_id, action).await?)
-                }
-                "sendCallSignal" => {
-                    let signal: CallSignal =
-                        serde_json::from_value(args.get("signal").cloned().unwrap_or(Value::Null))?;
-                    core.send_call_signal(signal).await?;
-                    Ok(json!(true))
-                }
-                "sendWebrtcSignal" => {
-                    let kind: CallSignalKind =
-                        serde_json::from_value(args.get("kind").cloned().unwrap_or(Value::Null))?;
-                    let payload = string_arg(&args, "payload")?;
-                    core.send_webrtc_signal(kind, &payload).await?;
-                    Ok(json!(true))
-                }
                 "protocolVersion" => Ok(json!(PROTOCOL_VERSION)),
-                other => Err(CoreError::InvalidInput(format!("Unknown method: {other}"))),
+                other => Err(CoreError::invalid(format!("Unknown method: {other}"))),
             }
         })
     }
@@ -282,18 +241,7 @@ fn string_arg(args: &Value, key: &str) -> Result<String, CoreError> {
     args.get(key)
         .and_then(Value::as_str)
         .map(|value| value.to_owned())
-        .ok_or_else(|| CoreError::InvalidInput(format!("Missing argument: {key}")))
-}
-
-fn optional_string(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .filter(|value| !value.is_empty())
-}
-
-fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+        .ok_or_else(|| CoreError::invalid(format!("Missing argument: {key}")))
 }
 
 unsafe fn read_c_string(value: *const c_char) -> Option<String> {

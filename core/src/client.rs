@@ -1,1027 +1,711 @@
 use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::sync::{broadcast, mpsc, RwLock};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 use crate::{
     error::CoreError,
     events::CoreEvent,
     model::{
-        CallState, CreateRoomRequest, MemberSummary, Message, RoomSummary, RoomView, SendState,
-        SessionInfo, SyncPhase,
+        BootstrapResponse, CreateRoomRequest, MemberSummary, Message, RoomSummary, RoomView,
+        SendState, SessionInfo, SyncPhase,
     },
-    protocol::{display_from_id, ClientFrame, ServerFrame, WireClient},
-    store::Store,
+    protocol::{Conn, Supabase},
     MAX_MESSAGE_BYTES,
 };
 
-const EVENT_CHANNEL_CAPACITY: usize = 512;
-const MESSAGE_PAGE: u32 = 120;
-const RECONNECT_MIN_SECS: u64 = 1;
-const RECONNECT_MAX_SECS: u64 = 20;
+/// How many recent messages one room loads.
+const RECENT_MESSAGES: u32 = 80;
+const SESSION_FILE: &str = "session.json";
 
-/// Connection details for the token-based session store.
-///
-/// There is no password login: the app collects the server address and an
-/// access token (paste it, or get it from your own auth service), then the core
-/// keeps the session and reconnects on launch.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// What the app sends to `signIn`: the Supabase project plus the name to show.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInRequest {
-    pub server_url: String,
-    pub token: String,
-    #[serde(default)]
-    pub display_name: Option<String>,
+    pub project_url: String,
+    pub anon_key: String,
+    pub display_name: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredSession {
-    session: SessionInfo,
-    token: String,
-}
-
-/// Shared state behind `Core`. Not public: hosts only see `Core`.
-pub(crate) struct Inner {
-    pub(crate) data_dir: PathBuf,
-    pub(crate) store: Store,
-    pub(crate) events: broadcast::Sender<CoreEvent>,
-    pub(crate) session: RwLock<Option<SessionInfo>>,
-    pub(crate) token: RwLock<Option<String>>,
-    pub(crate) call: RwLock<Option<CallState>>,
-    pub(crate) outbound: RwLock<Option<mpsc::UnboundedSender<String>>>,
-    pub(crate) open_rooms: RwLock<HashSet<String>>,
-    pub(crate) shutdown: AtomicBool,
-    pub(crate) socket_started: AtomicBool,
-}
-
-impl Inner {
-    pub(crate) fn emit(&self, event: CoreEvent) {
-        // No receivers is fine: the UI may not be attached yet.
-        let _ = self.events.send(event);
-    }
-
-    pub(crate) fn emit_rooms(&self) {
-        if let Ok(rooms) = self.store.rooms() {
-            self.emit(CoreEvent::RoomsUpdated { rooms });
-        }
-    }
-
-    /// Send the cached stream for a room to the UI.
-    pub(crate) async fn push_timeline(&self, room_id: &str) {
-        match self.store.messages(room_id, MESSAGE_PAGE) {
-            Ok(messages) => self.emit(CoreEvent::TimelineUpdated {
-                room_id: room_id.to_owned(),
-                messages,
-            }),
-            Err(error) => self.emit(CoreEvent::Error {
-                message: error.to_string(),
-            }),
-        }
-    }
-
-    pub(crate) async fn push_timeline_if_open(&self, room_id: &str) {
-        if self.open_rooms.read().await.contains(room_id) {
-            self.push_timeline(room_id).await;
-        }
-    }
-
-    pub(crate) async fn own_user_id(&self) -> Option<String> {
-        self.session
-            .read()
-            .await
-            .as_ref()
-            .map(|s| s.user_id.clone())
-    }
-
-    pub(crate) async fn push_call(&self, call: Option<CallState>) {
-        *self.call.write().await = call.clone();
-        self.emit(CoreEvent::CallUpdated { call });
-    }
-
-    pub(crate) async fn send_frame(&self, frame: &ClientFrame<'_>) -> Result<(), CoreError> {
-        let text = serde_json::to_string(frame)?;
-        let guard = self.outbound.read().await;
-        match guard.as_ref() {
-            Some(sender) => sender
-                .send(text)
-                .map_err(|_| CoreError::Network("The live connection closed.".to_owned())),
-            None => Err(CoreError::Network(
-                "The live connection is not open yet.".to_owned(),
-            )),
-        }
-    }
-}
-
-/// The standalone Relay engine.
-///
-/// Cheap to clone. Every UI update arrives through [`Core::subscribe`] as a
-/// typed [`CoreEvent`], and on iOS through the C ABI callback.
+/// The engine. Cheap to clone: all state lives behind an `Arc`.
 #[derive(Clone)]
 pub struct Core {
-    pub(crate) inner: Arc<Inner>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    http: Supabase,
+    data_dir: PathBuf,
+    session: AsyncMutex<StoredSession>,
+    cache: Mutex<Cache>,
+    events: broadcast::Sender<CoreEvent>,
+}
+
+/// The saved session: Supabase project, tokens and local identity.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSession {
+    #[serde(default)]
+    project_url: String,
+    #[serde(default)]
+    anon_key: String,
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    device_id: String,
+}
+
+impl StoredSession {
+    fn info(&self) -> SessionInfo {
+        SessionInfo {
+            user_id: self.user_id.clone(),
+            display_name: self.display_name.clone(),
+            project_url: self.project_url.clone(),
+            device_id: self.device_id.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    rooms: Vec<RoomSummary>,
+    timelines: HashMap<String, Vec<Message>>,
+    members: HashMap<String, Vec<MemberSummary>>,
 }
 
 impl Core {
-    /// Create the core. `data_dir` is supplied by the host (the app's
-    /// Application Support directory on iOS).
-    pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self, CoreError> {
-        let data_dir = data_dir.into();
+    /// Opens the core for a writable data directory.
+    pub fn new(data_dir: PathBuf) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&data_dir)?;
-        let store = Store::open(&data_dir.join("relay-cache.sqlite"))?;
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-
-        let restored = read_session_file(&data_dir);
-        let inner = Inner {
-            data_dir,
-            store,
-            events,
-            session: RwLock::new(restored.as_ref().map(|stored| stored.session.clone())),
-            token: RwLock::new(restored.as_ref().map(|stored| stored.token.clone())),
-            call: RwLock::new(None),
-            outbound: RwLock::new(None),
-            open_rooms: RwLock::new(HashSet::new()),
-            shutdown: AtomicBool::new(false),
-            socket_started: AtomicBool::new(false),
-        };
+        let session = read_session(&data_dir);
+        let (events, _) = broadcast::channel(256);
         Ok(Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(Inner {
+                http: Supabase::new()?,
+                data_dir,
+                session: AsyncMutex::new(session),
+                cache: Mutex::new(Cache::default()),
+                events,
+            }),
         })
     }
 
-    /// Subscribe to room, timeline, typing, call and connection updates.
+    /// Stream of typed events for the host UI.
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.inner.events.subscribe()
     }
 
-    /// Restore the saved session from disk. Never fails: with no session the
-    /// app shows the connect screen, and cached rooms still load.
-    pub async fn bootstrap(&self) -> crate::model::BootstrapResponse {
-        let session = self.inner.session.read().await.clone();
-        let rooms = self.inner.store.rooms().unwrap_or_default();
-        let saved_server = self.inner.store.meta("server_url").ok().flatten().is_some();
-        crate::model::BootstrapResponse {
-            configured: session.is_some() || saved_server,
-            authenticated: session.is_some(),
-            session,
+    // MARK: - Startup and session
+
+    /// Restores the saved project and session, and returns the cached rooms.
+    pub async fn bootstrap(&self) -> BootstrapResponse {
+        let session = self.inner.session.lock().await.clone();
+        let rooms = self
+            .inner
+            .cache
+            .lock()
+            .map(|cache| cache.rooms.clone())
+            .unwrap_or_default();
+        let authenticated = !session.access_token.is_empty() && !session.user_id.is_empty();
+        BootstrapResponse {
+            configured: !session.project_url.is_empty(),
+            authenticated,
+            session: if authenticated {
+                Some(session.info())
+            } else {
+                None
+            },
             rooms,
         }
     }
 
-    /// Save the server address before a token is known.
-    pub async fn configure(&self, server_url: &str) -> Result<String, CoreError> {
-        let normalized = normalize_server(server_url)?;
-        self.inner.store.set_meta("server_url", &normalized)?;
-        Ok(normalized)
-    }
+    /// Stores the Supabase project without signing in.
+    pub async fn configure(&self, project_url: &str, anon_key: &str) -> Result<bool, CoreError> {
+        let project_url = normalize_url(project_url)?;
+        let anon_key = check_key(anon_key)?;
 
-    /// Signed-in session, if any.
-    pub async fn session(&self) -> Option<SessionInfo> {
-        self.inner.session.read().await.clone()
-    }
-
-    /// Save the token session, load rooms and open the live connection.
-    pub async fn sign_in(&self, request: SignInRequest) -> Result<SessionInfo, CoreError> {
-        let server_url = normalize_server(&request.server_url)?;
-        let token = request.token.trim().to_owned();
-        if token.is_empty() {
-            return Err(CoreError::InvalidInput(
-                "Enter your access token.".to_owned(),
-            ));
+        let mut session = self.inner.session.lock().await;
+        if session.project_url != project_url || session.anon_key != anon_key {
+            session.access_token.clear();
+            session.refresh_token.clear();
+            session.user_id.clear();
         }
+        session.project_url = project_url;
+        session.anon_key = anon_key;
+        Ok(true)
+    }
 
-        let client = WireClient::new(&server_url, &token)?;
-        let profile = client.profile().await?;
-        let user_id = profile
-            .user_id
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| "me".to_owned());
-        let display_name = profile
-            .display_name
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| {
-                request
-                    .display_name
-                    .clone()
-                    .filter(|name| !name.trim().is_empty())
-            })
-            .unwrap_or_else(|| display_from_id(&user_id));
+    pub async fn session(&self) -> Option<SessionInfo> {
+        let session = self.inner.session.lock().await;
+        if session.access_token.is_empty() || session.user_id.is_empty() {
+            None
+        } else {
+            Some(session.info())
+        }
+    }
 
-        let device_id = self
-            .inner
-            .store
-            .meta("device_id")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                let id = new_id("device");
-                let _ = self.inner.store.set_meta("device_id", &id);
-                id
-            });
-
-        let session = SessionInfo {
-            user_id,
-            display_name,
-            server_url: server_url.clone(),
-            device_id,
+    /// Signs in with the anonymous user of this device, saves the name and
+    /// loads the room list.
+    pub async fn sign_in(&self, request: SignInRequest) -> Result<SessionInfo, CoreError> {
+        let project_url = normalize_url(&request.project_url)?;
+        let anon_key = check_key(&request.anon_key)?;
+        let display_name = {
+            let name = request.display_name.trim();
+            if name.is_empty() {
+                "Me".to_owned()
+            } else {
+                name.to_owned()
+            }
         };
 
-        self.inner.store.set_meta("server_url", &server_url)?;
-        write_session_file(
-            &self.inner.data_dir,
-            &StoredSession {
-                session: session.clone(),
-                token: token.clone(),
-            },
-        )?;
-
-        *self.inner.session.write().await = Some(session.clone());
-        *self.inner.token.write().await = Some(token);
-        self.inner.shutdown.store(false, Ordering::SeqCst);
-        self.inner.emit(CoreEvent::SessionChanged {
-            session: Some(session.clone()),
-        });
-
-        if let Err(error) = self.refresh_rooms().await {
-            self.inner.emit(CoreEvent::Error {
-                message: error.to_string(),
-            });
-            self.inner.emit_rooms();
+        let mut session = self.inner.session.lock().await;
+        let same_project = session.project_url == project_url && session.anon_key == anon_key;
+        if !same_project {
+            session.access_token.clear();
+            session.refresh_token.clear();
+            session.user_id.clear();
+        }
+        session.project_url = project_url.clone();
+        session.anon_key = anon_key.clone();
+        session.display_name = display_name.clone();
+        if session.device_id.is_empty() {
+            session.device_id = uuid::Uuid::new_v4().to_string();
         }
 
-        self.connect();
-        Ok(session)
+        if session.access_token.is_empty() || session.user_id.is_empty() {
+            let tokens = self
+                .inner
+                .http
+                .sign_in_anonymous(&project_url, &anon_key)
+                .await?;
+            let Some(user_id) = tokens.user_id else {
+                return Err(CoreError::server("Supabase did not return a user id."));
+            };
+            session.user_id = user_id;
+            session.access_token = tokens.access_token;
+            session.refresh_token = tokens.refresh_token;
+        }
+
+        let user_id = session.user_id.clone();
+        let conn = Conn {
+            project_url: project_url.clone(),
+            anon_key: anon_key.clone(),
+            access_token: session.access_token.clone(),
+        };
+
+        match self
+            .inner
+            .http
+            .upsert_profile(&conn, &user_id, &display_name)
+            .await
+        {
+            Ok(()) => {}
+            Err(CoreError::Unauthorized) => {
+                if session.refresh_token.is_empty() {
+                    return Err(CoreError::NotAuthenticated);
+                }
+                let tokens = self
+                    .inner
+                    .http
+                    .refresh(&project_url, &anon_key, &session.refresh_token)
+                    .await?;
+                session.access_token = tokens.access_token;
+                if !tokens.refresh_token.is_empty() {
+                    session.refresh_token = tokens.refresh_token;
+                }
+                let fresh = Conn {
+                    project_url: project_url.clone(),
+                    anon_key: anon_key.clone(),
+                    access_token: session.access_token.clone(),
+                };
+                self.inner
+                    .http
+                    .upsert_profile(&fresh, &user_id, &display_name)
+                    .await?;
+            }
+            Err(error) => return Err(error),
+        }
+
+        write_session(&self.inner.data_dir, &session)?;
+        let info = session.info();
+        drop(session);
+
+        self.emit(CoreEvent::SessionChanged {
+            session: Some(info.clone()),
+        });
+        self.emit(CoreEvent::SyncState {
+            state: SyncPhase::Connected,
+            detail: None,
+        });
+        let _ = self.refresh_rooms().await;
+        Ok(info)
     }
 
-    /// Clear the session, close the socket and remove cached rooms.
     pub async fn sign_out(&self) -> Result<(), CoreError> {
-        self.inner.shutdown.store(true, Ordering::SeqCst);
-        *self.inner.outbound.write().await = None;
-        *self.inner.session.write().await = None;
-        *self.inner.token.write().await = None;
-        self.inner.socket_started.store(false, Ordering::SeqCst);
-        *self.inner.call.write().await = None;
-        self.inner.open_rooms.write().await.clear();
+        let mut session = self.inner.session.lock().await;
+        session.access_token.clear();
+        session.refresh_token.clear();
+        session.user_id.clear();
+        write_session(&self.inner.data_dir, &session)?;
+        drop(session);
 
-        let path = session_file_path(&self.inner.data_dir);
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            *cache = Cache::default();
         }
-        self.inner.store.clear()?;
-
-        self.inner.emit(CoreEvent::SessionChanged { session: None });
-        self.inner.emit(CoreEvent::CallUpdated { call: None });
-        self.inner.emit(CoreEvent::SyncState {
+        self.emit(CoreEvent::SessionChanged { session: None });
+        self.emit(CoreEvent::SyncState {
             state: SyncPhase::Offline,
             detail: None,
         });
-        self.inner.emit_rooms();
+        self.emit(CoreEvent::RoomsUpdated { rooms: Vec::new() });
         Ok(())
     }
 
-    /// Build a REST client from the saved session.
-    pub(crate) async fn client(&self) -> Result<WireClient, CoreError> {
-        let session = self
-            .inner
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or(CoreError::NotAuthenticated)?;
-        let token = self
-            .inner
-            .token
-            .read()
-            .await
-            .clone()
-            .ok_or(CoreError::NotAuthenticated)?;
-        WireClient::new(&session.server_url, &token)
+    // MARK: - Rooms
+
+    /// Rooms from the last answer, for an instant paint.
+    pub fn rooms(&self) -> Vec<RoomSummary> {
+        self.inner
+            .cache
+            .lock()
+            .map(|cache| cache.rooms.clone())
+            .unwrap_or_default()
     }
 
-    // --- rooms -----------------------------------------------------------
-
-    pub async fn rooms(&self) -> Vec<RoomSummary> {
-        self.inner.store.rooms().unwrap_or_default()
-    }
-
-    /// Fetch the room list from the server and cache it.
     pub async fn refresh_rooms(&self) -> Result<Vec<RoomSummary>, CoreError> {
-        let client = self.client().await?;
-        for room in client.list_rooms().await? {
-            let summary = room.to_summary();
-            self.inner.store.save_room(&summary)?;
+        match self.fetch_rooms().await {
+            Ok(rooms) => {
+                if let Ok(mut cache) = self.inner.cache.lock() {
+                    cache.rooms = rooms.clone();
+                }
+                self.emit(CoreEvent::RoomsUpdated {
+                    rooms: rooms.clone(),
+                });
+                self.emit(CoreEvent::SyncState {
+                    state: SyncPhase::Connected,
+                    detail: None,
+                });
+                Ok(rooms)
+            }
+            Err(error) => {
+                self.emit(CoreEvent::SyncState {
+                    state: SyncPhase::Error,
+                    detail: Some(error.to_string()),
+                });
+                Err(error)
+            }
         }
-        let rooms = self.inner.store.rooms()?;
-        self.inner.emit(CoreEvent::RoomsUpdated {
-            rooms: rooms.clone(),
-        });
-        Ok(rooms)
     }
 
     pub async fn create_room(&self, request: CreateRoomRequest) -> Result<RoomSummary, CoreError> {
-        let name = request.name.trim();
-        if name.is_empty() {
-            return Err(CoreError::InvalidInput("Give the room a name.".to_owned()));
-        }
-        if name.chars().count() > 80 {
-            return Err(CoreError::InvalidInput(
-                "Room names are limited to 80 characters.".to_owned(),
-            ));
-        }
-        let topic = request
-            .topic
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let invite_code = request
-            .invite_code
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-
-        let client = self.client().await?;
-        let room = client
-            .create_room(
-                name,
-                topic,
-                request.visibility,
-                invite_code,
-                request.is_space,
-                request.is_direct,
-            )
-            .await?
-            .to_summary();
-        self.inner.store.save_room(&room)?;
-        self.inner.emit_rooms();
-        Ok(room)
-    }
-
-    /// Join a room with an invite/join code.
-    pub async fn join_room(&self, code: &str) -> Result<RoomSummary, CoreError> {
-        let code = code.trim();
-        if code.is_empty() {
-            return Err(CoreError::InvalidInput("Enter a join code.".to_owned()));
-        }
-        let client = self.client().await?;
-        let room = client.join_room(code).await?.to_summary();
-        self.inner.store.save_room(&room)?;
-        self.inner.emit_rooms();
-        Ok(room)
-    }
-
-    /// Open a room from the cache, then refresh it in the background.
-    pub async fn open_room(&self, room_id: &str) -> Result<RoomView, CoreError> {
-        if self.inner.store.room(room_id)?.is_none() {
-            return Err(CoreError::RoomNotFound(room_id.to_owned()));
-        }
-        let messages = self.inner.store.messages(room_id, MESSAGE_PAGE)?;
-        let members = self.inner.store.members(room_id)?;
-        let has_more = messages.len() as u32 >= MESSAGE_PAGE;
-        let call = self
-            .inner
-            .call
-            .read()
-            .await
-            .clone()
-            .filter(|state| state.room_id == room_id);
-
-        self.inner
-            .open_rooms
-            .write()
-            .await
-            .insert(room_id.to_owned());
-
-        let core = self.clone();
-        let id = room_id.to_owned();
-        tokio::spawn(async move {
-            if let Err(error) = core.sync_room(&id).await {
-                core.inner.emit(CoreEvent::Error {
-                    message: error.to_string(),
-                });
+        let conn = self.conn().await?;
+        let room_id = match self.inner.http.create_room(&conn, &request).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.create_room(&fresh, &request).await
             }
+            other => other,
+        }?;
+
+        let rooms = self.refresh_rooms().await?;
+        rooms
+            .into_iter()
+            .find(|room| room.id == room_id)
+            .ok_or(CoreError::RoomNotFound(room_id))
+    }
+
+    pub async fn join_room(&self, code: &str) -> Result<RoomSummary, CoreError> {
+        let code = code.trim().to_lowercase();
+        if code.is_empty() {
+            return Err(CoreError::invalid("Type the invite code first."));
+        }
+
+        let conn = self.conn().await?;
+        let room_id = match self.inner.http.join_room(&conn, &code).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.join_room(&fresh, &code).await
+            }
+            other => other,
+        }?;
+
+        let rooms = self.refresh_rooms().await?;
+        rooms
+            .into_iter()
+            .find(|room| room.id == room_id)
+            .ok_or(CoreError::RoomNotFound(room_id))
+    }
+
+    // MARK: - Messages
+
+    pub async fn open_room(&self, room_id: &str) -> Result<RoomView, CoreError> {
+        let messages = self.fetch_messages(room_id, RECENT_MESSAGES).await?;
+        let members = self.fetch_members(room_id).await?;
+
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            cache.timelines.insert(room_id.to_owned(), messages.clone());
+            cache.members.insert(room_id.to_owned(), members.clone());
+        }
+        self.emit(CoreEvent::TimelineUpdated {
+            room_id: room_id.to_owned(),
+            messages: messages.clone(),
+        });
+        self.emit(CoreEvent::MembersUpdated {
+            room_id: room_id.to_owned(),
+            members: members.clone(),
         });
 
         Ok(RoomView {
             room_id: room_id.to_owned(),
             messages,
             members,
-            call,
-            has_more,
         })
     }
 
-    /// Pull the newest page of history and the member list for one room.
-    pub(crate) async fn sync_room(&self, room_id: &str) -> Result<(), CoreError> {
-        let client = self.client().await?;
-        let own = self.inner.own_user_id().await.unwrap_or_default();
-
-        if let Ok(members) = client.members(room_id).await {
-            let members: Vec<MemberSummary> = members
-                .into_iter()
-                .map(|member| member.to_member(&own))
-                .collect();
-            self.inner.store.replace_members(room_id, &members)?;
-            self.inner.emit(CoreEvent::MembersUpdated {
-                room_id: room_id.to_owned(),
-                members,
-            });
-        }
-
-        let history = client.history(room_id, None, MESSAGE_PAGE).await?;
-        for wire in history {
-            let message = wire.to_message(room_id, &own);
-            self.inner.store.save_message(&message)?;
-        }
-        self.inner.push_timeline(room_id).await;
-        self.inner.emit_rooms();
-        Ok(())
+    /// The Supabase window has no paging yet, so there is never more history.
+    pub async fn load_older(&self, _room_id: &str) -> Result<bool, CoreError> {
+        Ok(false)
     }
 
-    /// Request older history. Returns `true` when the start is reached.
-    pub async fn load_older(&self, room_id: &str) -> Result<bool, CoreError> {
-        let client = self.client().await?;
-        let own = self.inner.own_user_id().await.unwrap_or_default();
-        let before = self.inner.store.earliest_timestamp(room_id)?;
-        let page = client.history(room_id, before, 40).await?;
-        let reached_start = page.len() < 40;
-        for wire in page {
-            let message = wire.to_message(room_id, &own);
-            self.inner.store.save_message(&message)?;
-        }
-        if !reached_start {
-            self.inner.store.set_meta(&format!("more:{room_id}"), "1")?;
-        }
-        self.inner.push_timeline(room_id).await;
-        Ok(reached_start)
+    pub fn members(&self, room_id: &str) -> Vec<MemberSummary> {
+        self.inner
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.members.get(room_id).cloned())
+            .unwrap_or_default()
     }
 
-    pub async fn members(&self, room_id: &str) -> Vec<MemberSummary> {
-        self.inner.store.members(room_id).unwrap_or_default()
-    }
+    /// Writes the local echo first, then posts the row. The saved row replaces
+    /// the echo in place by `client_msg_id`.
+    pub async fn send_message(&self, room_id: &str, body: &str) -> Result<Message, CoreError> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(CoreError::invalid("Type a message first."));
+        }
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(CoreError::invalid("That message is too long."));
+        }
 
-    // --- messages --------------------------------------------------------
+        let session = self.inner.session.lock().await.clone();
+        if session.access_token.is_empty() || session.user_id.is_empty() {
+            return Err(CoreError::NotAuthenticated);
+        }
 
-    /// Send a text message.
-    ///
-    /// The local echo is written and emitted **before** the network call, so a
-    /// sent message always shows immediately with `sendState: sending`.
-    pub async fn send_message(
-        &self,
-        room_id: &str,
-        body: &str,
-        reply_to: Option<&str>,
-    ) -> Result<Message, CoreError> {
-        let body = clean_body(body)?;
-        let session = self
-            .inner
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or(CoreError::NotAuthenticated)?;
-
-        let client_msg_id = new_id("cm");
-        let timestamp_ms = now_ms();
-        let message = Message {
+        let client_msg_id = uuid::Uuid::new_v4().to_string();
+        let local = Message {
             id: format!("local:{client_msg_id}"),
             client_msg_id: client_msg_id.clone(),
-            server_id: None,
             room_id: room_id.to_owned(),
-            sender_id: session.user_id.clone(),
-            sender_name: session.display_name.clone(),
-            body: body.clone(),
-            is_own: true,
-            is_edited: false,
-            is_deleted: false,
-            timestamp_ms,
+            author_id: session.user_id.clone(),
+            author_name: session.display_name.clone(),
+            body: body.to_owned(),
+            created_at: now_iso(),
             send_state: SendState::Sending,
-            reply_to: None,
-            attachment: None,
         };
+        self.cache_message(local);
+        self.emit_timeline(room_id);
 
-        self.inner.store.save_message(&message)?;
-        self.inner
-            .store
-            .touch_room(room_id, &preview(&body), timestamp_ms)?;
-        self.inner.push_timeline(room_id).await;
-        self.inner.emit_rooms();
-
-        self.spawn_delivery(
-            room_id.to_owned(),
-            client_msg_id,
-            body,
-            reply_to.map(str::to_owned),
-            timestamp_ms,
-        );
-
-        Ok(message)
+        match self
+            .post_message(room_id, &session, body, &client_msg_id)
+            .await
+        {
+            Ok(saved) => {
+                self.replace_message(room_id, &client_msg_id, saved.clone());
+                self.emit_timeline(room_id);
+                Ok(saved)
+            }
+            Err(error) => {
+                self.set_state(room_id, &client_msg_id, SendState::Failed);
+                self.emit_timeline(room_id);
+                Err(error)
+            }
+        }
     }
 
-    /// Retry a message that stayed in `failed` state.
     pub async fn retry_message(
         &self,
         room_id: &str,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
-        let mut message = self
+        let existing = self
             .inner
-            .store
-            .message_by_client_id(room_id, client_msg_id)?
-            .ok_or_else(|| CoreError::InvalidInput("That message is gone.".to_owned()))?;
-        if message.send_state == SendState::Sent {
-            return Ok(message);
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| {
+                cache
+                    .timelines
+                    .get(room_id)
+                    .and_then(|list| list.iter().find(|m| m.client_msg_id == client_msg_id))
+                    .cloned()
+            })
+            .ok_or_else(|| CoreError::invalid("That message is gone. Reopen the room."))?;
+
+        if existing.send_state == SendState::Sent {
+            return Ok(existing);
         }
-        message.send_state = SendState::Sending;
-        self.inner.store.save_message(&message)?;
-        self.inner.push_timeline(room_id).await;
 
-        self.spawn_delivery(
-            room_id.to_owned(),
-            message.client_msg_id.clone(),
-            message.body.clone(),
-            message
-                .reply_to
-                .as_ref()
-                .map(|reply| reply.message_id.clone()),
-            message.timestamp_ms,
-        );
-        Ok(message)
-    }
-
-    /// Mark a message as failed in the cache (used when the socket drops).
-    pub(crate) async fn fail_message(&self, room_id: &str, client_msg_id: &str) {
-        if self
-            .inner
-            .store
-            .set_send_state(room_id, client_msg_id, SendState::Failed)
-            .is_ok()
-        {
-            self.inner.push_timeline(room_id).await;
+        let session = self.inner.session.lock().await.clone();
+        if session.access_token.is_empty() {
+            return Err(CoreError::NotAuthenticated);
         }
-    }
 
-    fn spawn_delivery(
-        &self,
-        room_id: String,
-        client_msg_id: String,
-        body: String,
-        reply_to: Option<String>,
-        timestamp_ms: u64,
-    ) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            core.deliver(room_id, client_msg_id, body, reply_to, timestamp_ms)
-                .await;
-        });
-    }
+        self.set_state(room_id, client_msg_id, SendState::Sending);
+        self.emit_timeline(room_id);
 
-    async fn deliver(
-        &self,
-        room_id: String,
-        client_msg_id: String,
-        body: String,
-        reply_to: Option<String>,
-        timestamp_ms: u64,
-    ) {
-        let client = match self.client().await {
-            Ok(client) => client,
-            Err(error) => {
-                self.fail_message(&room_id, &client_msg_id).await;
-                self.inner.emit(CoreEvent::Error {
-                    message: error.to_string(),
-                });
-                return;
-            }
-        };
-
-        match client
-            .send_message(
-                &room_id,
-                &client_msg_id,
-                &body,
-                reply_to.as_deref(),
-                timestamp_ms,
-            )
+        match self
+            .post_message(room_id, &session, &existing.body, client_msg_id)
             .await
         {
-            Ok(wire) => {
-                let own = self.inner.own_user_id().await.unwrap_or_default();
-                let mut message = wire.to_message(&room_id, &own);
-                // Reconcile by the id the local echo already uses.
-                message.client_msg_id = client_msg_id.clone();
-                if let Ok(Some(previous)) = self
-                    .inner
-                    .store
-                    .message_by_client_id(&room_id, &client_msg_id)
-                {
-                    message.reply_to = previous.reply_to;
-                    message.send_state = SendState::Sent;
-                    // Keep an older local timestamp if the server sent none.
-                    if message.timestamp_ms == 0 {
-                        message.timestamp_ms = previous.timestamp_ms;
-                    }
-                }
-                if let Err(error) = self.inner.store.save_message(&message) {
-                    self.inner.emit(CoreEvent::Error {
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-                self.inner
-                    .store
-                    .touch_room(&room_id, &preview(&message.body), message.timestamp_ms)
-                    .ok();
-                self.inner.push_timeline(&room_id).await;
-                self.inner.emit_rooms();
+            Ok(saved) => {
+                self.replace_message(room_id, client_msg_id, saved.clone());
+                self.emit_timeline(room_id);
+                Ok(saved)
             }
             Err(error) => {
-                self.fail_message(&room_id, &client_msg_id).await;
-                self.inner.emit(CoreEvent::Error {
-                    message: format!("Message not sent: {error}"),
-                });
+                self.set_state(room_id, client_msg_id, SendState::Failed);
+                self.emit_timeline(room_id);
+                Err(error)
             }
         }
     }
 
-    /// Push typing state to the server. Best effort, so errors are dropped.
-    pub async fn send_typing(&self, room_id: &str, typing: bool) {
-        if let Ok(client) = self.client().await {
-            let _ = client.send_typing(room_id, typing).await;
+    // MARK: - Network
+
+    async fn conn(&self) -> Result<Conn, CoreError> {
+        let session = self.inner.session.lock().await;
+        if session.project_url.is_empty() {
+            return Err(CoreError::NotConfigured);
+        }
+        if session.access_token.is_empty() {
+            return Err(CoreError::NotAuthenticated);
+        }
+        Ok(Conn {
+            project_url: session.project_url.clone(),
+            anon_key: session.anon_key.clone(),
+            access_token: session.access_token.clone(),
+        })
+    }
+
+    /// Swaps the refresh token for a fresh access token after a 401.
+    async fn recover(&self, stale: &Conn) -> Result<Conn, CoreError> {
+        let mut session = self.inner.session.lock().await;
+        if session.refresh_token.is_empty() {
+            return Err(CoreError::NotAuthenticated);
+        }
+        let tokens = self
+            .inner
+            .http
+            .refresh(&stale.project_url, &stale.anon_key, &session.refresh_token)
+            .await?;
+        session.access_token = tokens.access_token;
+        if !tokens.refresh_token.is_empty() {
+            session.refresh_token = tokens.refresh_token;
+        }
+        write_session(&self.inner.data_dir, &session)?;
+        Ok(Conn {
+            project_url: session.project_url.clone(),
+            anon_key: session.anon_key.clone(),
+            access_token: session.access_token.clone(),
+        })
+    }
+
+    async fn fetch_rooms(&self) -> Result<Vec<RoomSummary>, CoreError> {
+        let conn = self.conn().await?;
+        match self.inner.http.rooms(&conn).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.rooms(&fresh).await
+            }
+            other => other,
         }
     }
 
-    // --- connection ------------------------------------------------------
-
-    /// Open the live WebSocket. Reconnects with backoff until sign out.
-    pub fn connect(&self) {
-        if self.inner.socket_started.swap(true, Ordering::SeqCst) {
-            return;
+    async fn fetch_messages(&self, room_id: &str, limit: u32) -> Result<Vec<Message>, CoreError> {
+        let conn = self.conn().await?;
+        match self.inner.http.messages(&conn, room_id, limit).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.messages(&fresh, room_id, limit).await
+            }
+            other => other,
         }
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            *inner.outbound.write().await = Some(sender);
-            socket_loop(inner.clone(), receiver).await;
-        });
-        self.inner.emit(CoreEvent::SyncState {
-            state: SyncPhase::Connecting,
-            detail: None,
-        });
     }
-}
 
-/// Read frames from the server and outgoing frames from the core.
-async fn socket_loop(inner: Arc<Inner>, mut outgoing: mpsc::UnboundedReceiver<String>) {
-    let mut backoff = RECONNECT_MIN_SECS;
+    async fn fetch_members(&self, room_id: &str) -> Result<Vec<MemberSummary>, CoreError> {
+        let session = self.inner.session.lock().await.clone();
+        let own_id = session.user_id.clone();
+        let conn = self.conn().await?;
+        match self.inner.http.members(&conn, room_id, &own_id).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.members(&fresh, room_id, &own_id).await
+            }
+            other => other,
+        }
+    }
 
-    while !inner.shutdown.load(Ordering::SeqCst) {
-        let client = match build_client(&inner).await {
-            Some(client) => client,
-            None => break,
+    async fn post_message(
+        &self,
+        room_id: &str,
+        session: &StoredSession,
+        body: &str,
+        client_msg_id: &str,
+    ) -> Result<Message, CoreError> {
+        let conn = Conn {
+            project_url: session.project_url.clone(),
+            anon_key: session.anon_key.clone(),
+            access_token: session.access_token.clone(),
         };
+        match self
+            .post_with(&conn, room_id, session, body, client_msg_id)
+            .await
+        {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.post_with(&fresh, room_id, session, body, client_msg_id)
+                    .await
+            }
+            other => other,
+        }
+    }
 
-        inner.emit(CoreEvent::SyncState {
-            state: SyncPhase::Connecting,
-            detail: None,
+    async fn post_with(
+        &self,
+        conn: &Conn,
+        room_id: &str,
+        session: &StoredSession,
+        body: &str,
+        client_msg_id: &str,
+    ) -> Result<Message, CoreError> {
+        self.inner
+            .http
+            .send_message(
+                conn,
+                room_id,
+                &session.user_id,
+                &session.display_name,
+                body,
+                client_msg_id,
+            )
+            .await
+    }
+
+    // MARK: - Cache and events
+
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.inner.events.send(event);
+    }
+
+    fn cache_message(&self, message: Message) {
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            cache
+                .timelines
+                .entry(message.room_id.clone())
+                .or_default()
+                .push(message);
+        }
+    }
+
+    fn replace_message(&self, room_id: &str, client_msg_id: &str, saved: Message) {
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            let list = cache.timelines.entry(room_id.to_owned()).or_default();
+            match list
+                .iter()
+                .position(|message| message.client_msg_id == client_msg_id)
+            {
+                Some(index) => list[index] = saved,
+                None => list.push(saved),
+            }
+        }
+    }
+
+    fn set_state(&self, room_id: &str, client_msg_id: &str, state: SendState) {
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            if let Some(list) = cache.timelines.get_mut(room_id) {
+                if let Some(message) = list
+                    .iter_mut()
+                    .find(|message| message.client_msg_id == client_msg_id)
+                {
+                    message.send_state = state;
+                }
+            }
+        }
+    }
+
+    fn emit_timeline(&self, room_id: &str) {
+        let messages = self
+            .inner
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.timelines.get(room_id).cloned())
+            .unwrap_or_default();
+        self.emit(CoreEvent::TimelineUpdated {
+            room_id: room_id.to_owned(),
+            messages,
         });
-
-        match tokio_tungstenite::connect_async(client.stream_url()).await {
-            Ok((mut socket, _)) => {
-                backoff = RECONNECT_MIN_SECS;
-                inner.emit(CoreEvent::SyncState {
-                    state: SyncPhase::Connected,
-                    detail: None,
-                });
-                let subscribe = json!({ "type": "subscribe" }).to_string();
-                let _ = socket.send(WsMessage::Text(subscribe.into())).await;
-
-                loop {
-                    tokio::select! {
-                        incoming = socket.next() => match incoming {
-                            Some(Ok(WsMessage::Text(text))) => {
-                                handle_frame(&inner, text.as_str()).await;
-                            }
-                            Some(Ok(WsMessage::Ping(payload))) => {
-                                let _ = socket.send(WsMessage::Pong(payload)).await;
-                            }
-                            Some(Ok(WsMessage::Close(_))) | None => break,
-                            Some(Err(_)) => break,
-                            _ => {}
-                        },
-                        outgoing_frame = outgoing.recv() => match outgoing_frame {
-                            Some(text) => {
-                                if socket
-                                    .send(WsMessage::Text(text.into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            None => return,
-                        },
-                    }
-                }
-            }
-            Err(error) => {
-                inner.emit(CoreEvent::SyncState {
-                    state: SyncPhase::Error,
-                    detail: Some(error.to_string()),
-                });
-            }
-        }
-
-        if inner.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        inner.emit(CoreEvent::SyncState {
-            state: SyncPhase::Offline,
-            detail: None,
-        });
-        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(RECONNECT_MAX_SECS);
-    }
-
-    inner.emit(CoreEvent::SyncState {
-        state: SyncPhase::Offline,
-        detail: None,
-    });
-}
-
-async fn build_client(inner: &Arc<Inner>) -> Option<WireClient> {
-    let session = inner.session.read().await.clone()?;
-    let token = inner.token.read().await.clone()?;
-    WireClient::new(&session.server_url, &token).ok()
-}
-
-async fn handle_frame(inner: &Arc<Inner>, text: &str) {
-    let frame = match serde_json::from_str::<ServerFrame>(text) {
-        Ok(frame) => frame,
-        Err(error) => {
-            inner.emit(CoreEvent::Error {
-                message: format!("Could not read a server frame: {error}"),
-            });
-            return;
-        }
-    };
-
-    let own = inner.own_user_id().await.unwrap_or_default();
-
-    match frame {
-        ServerFrame::Ready { rooms } => {
-            for room in rooms {
-                let summary = room.to_summary();
-                let _ = inner.store.save_room(&summary);
-            }
-            inner.emit_rooms();
-            inner.emit(CoreEvent::SyncState {
-                state: SyncPhase::Connected,
-                detail: None,
-            });
-        }
-        ServerFrame::MessageNew { message } => {
-            let room_id = message.room_id.clone().unwrap_or_default();
-            if room_id.is_empty() {
-                return;
-            }
-            let message = message.to_message(&room_id, &own);
-            inner
-                .store
-                .touch_room(&room_id, &preview(&message.body), message.timestamp_ms)
-                .ok();
-            if inner.store.save_message(&message).is_ok() {
-                inner.push_timeline_if_open(&room_id).await;
-                inner.emit_rooms();
-            }
-        }
-        ServerFrame::MessageAck {
-            client_msg_id,
-            message,
-        } => {
-            let room_id = message.room_id.clone().unwrap_or_else(|| String::new());
-            let mut message = message.to_message(&room_id, &own);
-            if let Some(id) = client_msg_id {
-                message.client_msg_id = id;
-            }
-            if inner.store.save_message(&message).is_ok() {
-                inner.push_timeline(&room_id).await;
-                inner.emit_rooms();
-            }
-        }
-        ServerFrame::RoomUpdated { room } => {
-            let summary = room.to_summary();
-            let _ = inner.store.save_room(&summary);
-            inner.emit_rooms();
-        }
-        ServerFrame::Typing {
-            room_id,
-            user_id,
-            display_name,
-            typing,
-        } => {
-            let users = if typing && user_id != own {
-                vec![MemberSummary {
-                    display_name: display_name
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| display_from_id(&user_id)),
-                    user_id,
-                    is_own: false,
-                    is_online: true,
-                }]
-            } else {
-                Vec::new()
-            };
-            inner.emit(CoreEvent::Typing { room_id, users });
-        }
-        ServerFrame::CallSignal { signal } => {
-            let call = inner.call.read().await.clone();
-            matches_remote_call(inner, call, &signal).await;
-        }
-        ServerFrame::CallState { state } => {
-            if state.phase == crate::model::CallPhase::Ended {
-                let _ = inner.store.clear_call(&state.room_id);
-                inner.push_call(None).await;
-            } else {
-                let _ = inner.store.save_call(&state);
-                inner.push_call(Some(state)).await;
-            }
-        }
-        ServerFrame::Error { message } => {
-            inner.emit(CoreEvent::Error {
-                message: message.unwrap_or_else(|| "The server reported an error.".to_owned()),
-            });
-        }
-        ServerFrame::Pong => {}
     }
 }
 
-/// Turn an incoming call signal into a call state change.
-async fn matches_remote_call(
-    inner: &Arc<Inner>,
-    current: Option<CallState>,
-    signal: &crate::model::CallSignal,
-) {
-    use crate::model::{CallDirection, CallPhase, CallSignalKind};
+// MARK: - Files
 
-    inner.emit(CoreEvent::CallSignalReceived {
-        signal: signal.clone(),
-    });
-
-    match signal.kind {
-        CallSignalKind::Invite => {
-            if current.is_some() {
-                return;
-            }
-            let room = inner.store.room(&signal.room_id).ok().flatten();
-            let members = inner.store.members(&signal.room_id).unwrap_or_default();
-            let own = inner.own_user_id().await.unwrap_or_default();
-            let peer = members.iter().find(|member| !member.is_own).cloned();
-            let call = CallState {
-                call_id: signal.call_id.clone(),
-                room_id: signal.room_id.clone(),
-                room_name: room
-                    .as_ref()
-                    .map(|room| room.name.clone())
-                    .unwrap_or_else(|| "Room".to_owned()),
-                peer_id: peer
-                    .as_ref()
-                    .map(|member| member.user_id.clone())
-                    .or_else(|| signal.payload.clone())
-                    .unwrap_or_else(|| own.clone()),
-                peer_name: peer
-                    .as_ref()
-                    .map(|member| member.display_name.clone())
-                    .unwrap_or_else(|| "Someone".to_owned()),
-                direction: CallDirection::Incoming,
-                phase: CallPhase::Ringing,
-                is_video: signal
-                    .payload
-                    .as_deref()
-                    .map(|payload| payload.contains("video"))
-                    .unwrap_or(false),
-                is_muted: false,
-                started_at_ms: now_ms(),
-            };
-            let _ = inner.store.save_call(&call);
-            inner.push_call(Some(call)).await;
-        }
-        CallSignalKind::Accept => {
-            if let Some(mut call) = current {
-                if call.call_id == signal.call_id {
-                    call.phase = CallPhase::Active;
-                    call.started_at_ms = now_ms();
-                    let _ = inner.store.save_call(&call);
-                    inner.push_call(Some(call)).await;
-                }
-            }
-        }
-        CallSignalKind::Reject | CallSignalKind::Hangup => {
-            if let Some(call) = current {
-                if call.call_id == signal.call_id {
-                    let _ = inner.store.clear_call(&call.room_id);
-                    inner.push_call(None).await;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-// --- helpers -------------------------------------------------------------
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
+fn read_session(data_dir: &Path) -> StoredSession {
+    std::fs::read_to_string(data_dir.join(SESSION_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn new_id(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{nanos:x}-{counter:x}")
-}
-
-fn clean_body(body: &str) -> Result<String, CoreError> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::InvalidInput(
-            "Write a message before sending.".to_owned(),
-        ));
-    }
-    if trimmed.len() > MAX_MESSAGE_BYTES {
-        return Err(CoreError::InvalidInput(
-            "The message is too long (limit 64 KB).".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-/// One-line room-list preview.
-pub(crate) fn preview(body: &str) -> String {
-    let single: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single.chars();
-    let short: String = chars.by_ref().take(110).collect();
-    if chars.next().is_some() {
-        format!("{short}…")
-    } else {
-        short
-    }
-}
-
-fn normalize_server(input: &str) -> Result<String, CoreError> {
-    let trimmed = input.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(CoreError::InvalidInput(
-            "Enter your server address, for example https://chat.example.com".to_owned(),
-        ));
-    }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(CoreError::InvalidInput(
-            "The server address must start with https:// or http://".to_owned(),
-        ));
-    }
-    if trimmed.contains(char::is_whitespace) {
-        return Err(CoreError::InvalidInput(
-            "The server address must not contain spaces.".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn session_file_path(data_dir: &PathBuf) -> PathBuf {
-    data_dir.join("session.json")
-}
-
-fn read_session_file(data_dir: &PathBuf) -> Option<StoredSession> {
-    let raw = std::fs::read_to_string(session_file_path(data_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn write_session_file(data_dir: &PathBuf, stored: &StoredSession) -> Result<(), CoreError> {
-    std::fs::create_dir_all(data_dir)?;
-    let path = session_file_path(data_dir);
-    let json = serde_json::to_vec(stored)?;
-    std::fs::write(&path, json)?;
+fn write_session(data_dir: &Path, session: &StoredSession) -> Result<(), CoreError> {
+    let path = data_dir.join(SESSION_FILE);
+    let text = serde_json::to_string_pretty(session)?;
+    std::fs::write(&path, text)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+fn normalize_url(text: &str) -> Result<String, CoreError> {
+    let mut value = text.trim().trim_end_matches('/').to_owned();
+    if value.is_empty() {
+        return Err(CoreError::invalid("Paste your Supabase project URL."));
+    }
+    if !value.starts_with("http") {
+        value = format!("https://{value}");
+    }
+    if !value.contains('.') {
+        return Err(CoreError::invalid(
+            "That project URL is not valid. It looks like https://abcd.supabase.co",
+        ));
+    }
+    Ok(value)
+}
+
+fn check_key(anon_key: &str) -> Result<String, CoreError> {
+    let key = anon_key.trim().to_owned();
+    if key.len() < 20 {
+        return Err(CoreError::invalid(
+            "That anon key looks too short. Copy the anon public key again.",
+        ));
+    }
+    Ok(key)
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

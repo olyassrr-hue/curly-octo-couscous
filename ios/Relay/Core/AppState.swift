@@ -3,12 +3,11 @@ import SwiftUI
 
 /// The single source of truth for the SwiftUI screens.
 ///
-/// All network work goes through `SupabaseClient`. Rooms and messages come back
-/// from Supabase; the open room refreshes with a short poll so new messages
-/// appear without extra libraries.
+/// All work goes through `RelayCoreBridge`, which owns the Rust engine. The
+/// engine talks to Supabase; this type only holds what the screens draw.
 @MainActor
 final class AppState: ObservableObject {
-    @Published private(set) var isConfigured: Bool
+    @Published private(set) var isConfigured = false
     @Published private(set) var session: SessionInfo?
     @Published private(set) var rooms: [RoomSummary] = []
     @Published private(set) var messages: [String: [ChatMessage]] = [:]
@@ -18,7 +17,8 @@ final class AppState: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var isWorking = false
 
-    private var client: SupabaseClient?
+    private var bridge: RelayCoreBridge?
+    private var started = false
     private var pollTask: Task<Void, Never>?
 
     private enum Storage {
@@ -28,7 +28,17 @@ final class AppState: ObservableObject {
     }
 
     init() {
-        isConfigured = Self.loadConfig() != nil
+        do {
+            let bridge = try RelayCoreBridge(dataDirectory: Self.dataDirectory())
+            self.bridge = bridge
+            bridge.onEvent = { [weak self] event in
+                Task { @MainActor in
+                    self?.handle(event: event)
+                }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     // MARK: - Setup
@@ -45,37 +55,32 @@ final class AppState: ObservableObject {
         UserDefaults.standard.string(forKey: Storage.displayName) ?? ""
     }
 
-    /// First run, and the Connect screen: store the project settings, make an
-    /// anonymous user and save the name.
+    /// First run: store the Supabase project, make the anonymous user and save
+    /// the name.
     func connect(projectURL: String, anonKey: String, displayName: String) async {
-        guard !isWorking else { return }
+        guard !isWorking, let bridge else { return }
         isWorking = true
         defer { isWorking = false }
 
         do {
-            let url = try Self.parseProjectURL(projectURL)
+            let url = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = anonKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard key.count > 20 else {
-                throw RelayError.message("That key is too short. Copy the anon public key again.")
-            }
             let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else {
-                throw RelayError.message("Type a name first.")
-            }
 
-            let client = SupabaseClient(config: SupabaseConfig(projectURL: url, anonKey: key))
-            let userId = try await client.ensureSession()
-            try await client.setDisplayName(name, userId: userId)
+            let info: SessionInfo = try await bridge.request("signIn", [
+                "projectUrl": url,
+                "anonKey": key,
+                "displayName": name,
+            ])
 
-            UserDefaults.standard.set(url.absoluteString, forKey: Storage.projectURL)
+            UserDefaults.standard.set(url, forKey: Storage.projectURL)
             UserDefaults.standard.set(key, forKey: Storage.anonKey)
             UserDefaults.standard.set(name, forKey: Storage.displayName)
 
-            self.client = client
-            self.session = SessionInfo(userId: userId, displayName: name)
-            self.isConfigured = true
-            self.syncPhase = .connected
-            self.errorMessage = nil
+            session = info
+            isConfigured = true
+            syncPhase = .connected
+            errorMessage = nil
             await refreshRooms()
         } catch {
             syncPhase = .error
@@ -85,26 +90,18 @@ final class AppState: ObservableObject {
 
     /// Called once by the root view. Reuses the saved session when there is one.
     func start() async {
-        guard client == nil, session == nil else { return }
-        guard let config = Self.loadConfig() else { return }
-
-        isWorking = true
-        defer { isWorking = false }
-        syncPhase = .connecting
+        guard !started, let bridge else { return }
+        started = true
 
         do {
-            let client = SupabaseClient(config: config)
-            let userId = try await client.ensureSession()
-            let name = savedDisplayName.isEmpty ? "Me" : savedDisplayName
-            try? await client.setDisplayName(name, userId: userId)
-
-            self.client = client
-            self.session = SessionInfo(userId: userId, displayName: name)
-            self.isConfigured = true
-            self.syncPhase = .connected
-            await refreshRooms()
+            let boot: BootstrapResponse = try await bridge.request("bootstrap")
+            rooms = Self.sorted(boot.rooms)
+            session = boot.session
+            isConfigured = boot.configured
+            if boot.authenticated {
+                await refreshRooms()
+            }
         } catch {
-            syncPhase = .error
             errorMessage = error.localizedDescription
         }
     }
@@ -112,24 +109,26 @@ final class AppState: ObservableObject {
     func signOut() async {
         pollTask?.cancel()
         pollTask = nil
-        await client?.signOut()
-        client = nil
-        session = nil
-        rooms = []
-        messages = [:]
-        members = [:]
-        activeRoomId = nil
-        syncPhase = .offline
+        do {
+            try await bridge?.fire("signOut")
+            session = nil
+            rooms = []
+            messages = [:]
+            members = [:]
+            activeRoomId = nil
+            syncPhase = .offline
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     // MARK: - Rooms
 
     func refreshRooms() async {
-        guard let client else { return }
+        guard let bridge else { return }
         do {
-            let list = try await client.rooms()
-            rooms = list.sorted { $0.activityDate > $1.activityDate }
-            if syncPhase != .connected { syncPhase = .connected }
+            let list: [RoomSummary] = try await bridge.request("refreshRooms")
+            rooms = Self.sorted(list)
         } catch {
             syncPhase = .error
             errorMessage = error.localizedDescription
@@ -143,25 +142,26 @@ final class AppState: ObservableObject {
         isPrivate: Bool,
         isSpace: Bool
     ) async throws -> RoomSummary {
-        guard let client else { throw RelayError.message("Connect first.") }
-        let roomId = try await client.createRoom(
-            name: name,
-            topic: topic,
-            isPrivate: isPrivate,
-            isSpace: isSpace
-        )
-        await refreshRooms()
-        guard let room = rooms.first(where: { $0.id == roomId }) else {
-            throw RelayError.message("Room made. Pull to refresh the list.")
+        guard let bridge else { throw RelayError.message("The core is not open.") }
+        let room: RoomSummary = try await bridge.request("createRoom", [
+            "name": name,
+            "topic": topic,
+            "isPrivate": isPrivate,
+            "isSpace": isSpace,
+        ])
+        if !rooms.contains(where: { $0.id == room.id }) {
+            rooms = Self.sorted(rooms + [room])
         }
         return room
     }
 
     func joinRoom(code: String) async throws {
-        guard let client else { throw RelayError.message("Connect first.") }
-        let roomId = try await client.joinRoom(code: code)
-        await refreshRooms()
-        activeRoomId = roomId
+        guard let bridge else { throw RelayError.message("The core is not open.") }
+        let room: RoomSummary = try await bridge.request("joinRoom", ["code": code])
+        if !rooms.contains(where: { $0.id == room.id }) {
+            rooms = Self.sorted(rooms + [room])
+        }
+        activeRoomId = room.id
     }
 
     // MARK: - Open room
@@ -172,7 +172,7 @@ final class AppState: ObservableObject {
         await load(roomId: roomId)
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if Task.isCancelled { return }
                 await self?.load(roomId: roomId)
             }
@@ -185,16 +185,11 @@ final class AppState: ObservableObject {
     }
 
     private func load(roomId: String) async {
-        guard let client else { return }
+        guard let bridge else { return }
         do {
-            async let messageTask = client.messages(roomId: roomId, limit: 80)
-            async let memberTask = client.members(roomId: roomId)
-
-            let fetchedMessages = try await messageTask
-            let fetchedMembers = try await memberTask
-
-            messages[roomId] = Self.merge(local: messages[roomId] ?? [], server: fetchedMessages)
-            members[roomId] = fetchedMembers
+            let view: RoomView = try await bridge.request("openRoom", ["roomId": roomId])
+            messages[roomId] = Self.merge(local: messages[roomId] ?? [], server: view.messages)
+            members[roomId] = view.members
             if syncPhase != .connected { syncPhase = .connected }
         } catch {
             syncPhase = .error
@@ -203,54 +198,68 @@ final class AppState: ObservableObject {
 
     // MARK: - Messages
 
+    /// The core writes the local echo first, so the bubble shows before the
+    /// round trip ends. A failure leaves the bubble with a Retry button.
     func send(text: String, in roomId: String) async {
-        guard let client, let session else { return }
+        guard let bridge else { return }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return }
-
-        let clientMsgId = UUID().uuidString
-        let local = ChatMessage(
-            id: "local:\(clientMsgId)",
-            clientMsgId: clientMsgId,
-            roomId: roomId,
-            authorId: session.userId,
-            authorName: session.displayName,
-            body: body,
-            createdAt: RelayDate.string(from: Date()),
-            sendState: .sending
-        )
-        replace(local, in: roomId)
-
         do {
-            let saved = try await client.sendMessage(
-                roomId: roomId,
-                authorId: session.userId,
-                authorName: session.displayName,
-                body: body,
-                clientMsgId: clientMsgId
+            let message: ChatMessage = try await bridge.request(
+                "sendMessage",
+                ["roomId": roomId, "body": body]
             )
-            replace(saved, in: roomId)
+            merge(message, into: roomId)
         } catch {
-            updateState(.failed, clientMsgId: clientMsgId, roomId: roomId)
-            errorMessage = error.localizedDescription
+            // The failed row arrives as a timeline event and shows Retry.
         }
     }
 
     func retry(_ message: ChatMessage) async {
-        guard let client, let session else { return }
-        updateState(.sending, clientMsgId: message.clientMsgId, roomId: message.roomId)
+        guard let bridge else { return }
         do {
-            let saved = try await client.sendMessage(
-                roomId: message.roomId,
-                authorId: session.userId,
-                authorName: session.displayName,
-                body: message.body,
-                clientMsgId: message.clientMsgId
+            let updated: ChatMessage = try await bridge.request(
+                "retryMessage",
+                ["roomId": message.roomId, "clientMsgId": message.clientMsgId]
             )
-            replace(saved, in: message.roomId)
+            merge(updated, into: message.roomId)
         } catch {
-            updateState(.failed, clientMsgId: message.clientMsgId, roomId: message.roomId)
             errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Core events
+
+    private func handle(event: [String: Any]) {
+        guard let type = event["type"] as? String else { return }
+
+        switch type {
+        case "roomsUpdated":
+            if let list: [RoomSummary] = decode(event["rooms"]) {
+                rooms = Self.sorted(list)
+            }
+        case "timelineUpdated":
+            guard
+                let roomId = event["roomId"] as? String,
+                let list: [ChatMessage] = decode(event["messages"])
+            else { return }
+            messages[roomId] = list
+        case "membersUpdated":
+            guard
+                let roomId = event["roomId"] as? String,
+                let list: [MemberSummary] = decode(event["members"])
+            else { return }
+            members[roomId] = list
+        case "syncState":
+            if let raw = event["state"] as? String, let phase = SyncPhase(rawValue: raw) {
+                syncPhase = phase
+            }
+        case "sessionChanged":
+            session = decode(event["session"])
+        case "error":
+            errorMessage = event["message"] as? String
+        default:
+            break
         }
     }
 
@@ -269,7 +278,7 @@ final class AppState: ObservableObject {
         message.authorId == session?.userId
     }
 
-    private func replace(_ message: ChatMessage, in roomId: String) {
+    private func merge(_ message: ChatMessage, into roomId: String) {
         var list = messages[roomId] ?? []
         if let index = list.firstIndex(where: { $0.clientMsgId == message.clientMsgId }) {
             list[index] = message
@@ -277,15 +286,6 @@ final class AppState: ObservableObject {
             list.append(message)
         }
         list.sort { $0.date < $1.date }
-        messages[roomId] = list
-    }
-
-    private func updateState(_ state: SendState, clientMsgId: String, roomId: String) {
-        guard var list = messages[roomId],
-              let index = list.firstIndex(where: { $0.clientMsgId == clientMsgId }) else {
-            return
-        }
-        list[index].sendState = state
         messages[roomId] = list
     }
 
@@ -301,26 +301,29 @@ final class AppState: ObservableObject {
         return result
     }
 
-    private static func parseProjectURL(_ text: String) throws -> URL {
-        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleaned.lowercased().hasPrefix("http") {
-            cleaned = "https://" + cleaned
-        }
-        guard let url = URL(string: cleaned), let host = url.host, host.contains(".") else {
-            throw RelayError.message("That project URL is not valid. It looks like https://abcd.supabase.co")
-        }
-        return url
+    private func decode<T: Decodable>(_ value: Any?) -> T? {
+        guard let value, JSONSerialization.isValidJSONObject(value) else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
-    private static func loadConfig() -> SupabaseConfig? {
-        guard
-            let urlText = UserDefaults.standard.string(forKey: Storage.projectURL),
-            let url = URL(string: urlText),
-            let key = UserDefaults.standard.string(forKey: Storage.anonKey),
-            !key.isEmpty
-        else {
-            return nil
+    private static func sorted(_ rooms: [RoomSummary]) -> [RoomSummary] {
+        rooms.sorted { lhs, rhs in
+            if lhs.isSpace != rhs.isSpace { return lhs.isSpace && !rhs.isSpace }
+            if lhs.activityDate != rhs.activityDate {
+                return lhs.activityDate > rhs.activityDate
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
-        return SupabaseConfig(projectURL: url, anonKey: key)
+    }
+
+    private static func dataDirectory() throws -> URL {
+        let base = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        return base.appendingPathComponent("Relay", isDirectory: true)
     }
 }

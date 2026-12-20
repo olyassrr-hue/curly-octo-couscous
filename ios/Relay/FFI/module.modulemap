@@ -1,0 +1,4 @@
+module RelayCore {
+    header "relay_core.h"
+    export *
+}

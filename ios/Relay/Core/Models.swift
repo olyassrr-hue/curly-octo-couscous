@@ -1,15 +1,26 @@
 import Foundation
 
+// Swift mirrors of the JSON snapshots from `relay-core` (serde camelCase).
+
 /// The signed-in person on this phone.
-struct SessionInfo: Equatable, Identifiable {
+struct SessionInfo: Codable, Equatable, Identifiable {
     let userId: String
     let displayName: String
+    let projectUrl: String
+    let deviceId: String
 
     var id: String { userId }
     var initials: String { String(displayName.prefix(2)).uppercased() }
 }
 
-/// One row of the `my_rooms` view in Supabase.
+/// Answer to `bootstrap`: what the core restored from disk.
+struct BootstrapResponse: Codable {
+    let configured: Bool
+    let authenticated: Bool
+    let session: SessionInfo?
+    let rooms: [RoomSummary]
+}
+
 struct RoomSummary: Codable, Identifiable, Equatable {
     let id: String
     let name: String
@@ -21,22 +32,10 @@ struct RoomSummary: Codable, Identifiable, Equatable {
     var lastMessage: String?
     var lastActivity: String?
 
-    enum CodingKeys: String, CodingKey {
-        case id, name, topic
-        case isPrivate, isSpace, inviteCode, memberCount, lastMessage, lastActivity
-    }
-
     var activityDate: Date { RelayDate.parse(lastActivity) ?? .distantPast }
 }
 
-/// One row of the `room_member_list` view.
-struct RoomMemberRow: Codable, Equatable {
-    let roomId: String
-    let userId: String
-    let displayName: String
-}
-
-struct MemberSummary: Identifiable, Equatable {
+struct MemberSummary: Codable, Identifiable, Equatable {
     let userId: String
     let displayName: String
     var isOwn: Bool = false
@@ -45,13 +44,12 @@ struct MemberSummary: Identifiable, Equatable {
     var initials: String { String(displayName.prefix(2)).uppercased() }
 }
 
-enum SendState {
+enum SendState: String, Codable {
     case sending
     case sent
     case failed
 }
 
-/// One row of the `messages` table. `sendState` stays on the phone only.
 struct ChatMessage: Codable, Identifiable, Equatable {
     let id: String
     let clientMsgId: String
@@ -60,16 +58,18 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     let authorName: String
     let body: String
     let createdAt: String
-    var sendState: SendState = .sent
-
-    enum CodingKeys: String, CodingKey {
-        case id, clientMsgId, roomId, authorId, authorName, body, createdAt
-    }
+    var sendState: SendState
 
     var date: Date { RelayDate.parse(createdAt) ?? .distantPast }
 }
 
-enum SyncPhase: String {
+struct RoomView: Codable {
+    let roomId: String
+    let messages: [ChatMessage]
+    let members: [MemberSummary]
+}
+
+enum SyncPhase: String, Codable {
     case offline
     case connecting
     case connected
@@ -113,9 +113,5 @@ enum RelayDate {
     static func parse(_ text: String?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
         return withFraction.date(from: text) ?? plain.date(from: text)
-    }
-
-    static func string(from date: Date) -> String {
-        withFraction.string(from: date)
     }
 }
