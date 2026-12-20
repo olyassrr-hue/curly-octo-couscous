@@ -1,40 +1,42 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
-/// Bottom composer. It sits in the safe area, so the native keyboard pushes it
-/// up without any manual offset math.
+/// Bottom composer: words, a picture from the library, the camera, or a voice
+/// note. It sits in the safe area, so the keyboard pushes it up by itself.
 struct Composer: View {
     @Binding var text: String
     @FocusState.Binding var isFocused: Bool
     let placeholder: String
+    let isBusy: Bool
     let onSend: () -> Void
+    let onSendPhoto: (Data) -> Void
+    let onSendVoice: (URL, Int) -> Void
+
+    @StateObject private var recorder = VoiceRecorder()
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var showingSources = false
+    @State private var showingLibrary = false
+    @State private var showingCamera = false
+    @State private var showingMicDenied = false
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var timerText: String {
+        String(format: "%d:%02d", recorder.seconds / 60, recorder.seconds % 60)
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField(placeholder, text: $text, axis: .vertical)
-                .focused($isFocused)
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .font(.system(size: 16))
-                .foregroundStyle(Theme.text)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Theme.composer, in: RoundedRectangle(cornerRadius: 18))
-                .submitLabel(.send)
-                .onSubmit(send)
-
-            Button(action: send) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(canSend ? Theme.accent : Theme.composer, in: Circle())
+            if recorder.isRecording {
+                recordingBar
+            } else {
+                sourceButton
+                textField
+                trailingButton
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -45,11 +47,166 @@ struct Composer: View {
                 .fill(Theme.divider)
                 .frame(height: 1)
         }
+        .confirmationDialog("Send a file", isPresented: $showingSources, titleVisibility: .visible) {
+            Button("Photo library") { showingLibrary = true }
+            Button("Camera") { showingCamera = true }
+            Button("Cancel", role: .cancel) {}
+        }
+        .photosPicker(isPresented: $showingLibrary, selection: $pickerItem, matching: .images)
+        .onChange(of: pickerItem) { item in
+            guard let item else { return }
+            Task { await load(item) }
+        }
+        .fullScreenCover(isPresented: $showingCamera) {
+            CameraPicker(
+                onPicked: { image in
+                    showingCamera = false
+                    send(image: image)
+                },
+                onCancel: { showingCamera = false }
+            )
+            .ignoresSafeArea()
+        }
+        .alert("No microphone access", isPresented: $showingMicDenied) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open Settings, then Relay, and turn on Microphone.")
+        }
     }
+
+    // MARK: - Pieces
+
+    private var sourceButton: some View {
+        Button {
+            showingSources = true
+        } label: {
+            ZStack {
+                Circle().fill(Theme.composer)
+                if isBusy {
+                    ProgressView().tint(Theme.muted)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                }
+            }
+            .frame(width: 34, height: 34)
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy || recorder.isRecording)
+    }
+
+    private var textField: some View {
+        TextField(placeholder, text: $text, axis: .vertical)
+            .focused($isFocused)
+            .lineLimit(1...5)
+            .textFieldStyle(.plain)
+            .font(.system(size: 16))
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Theme.composer, in: RoundedRectangle(cornerRadius: 18))
+            .submitLabel(.send)
+            .onSubmit(send)
+    }
+
+    @ViewBuilder
+    private var trailingButton: some View {
+        if canSend {
+            Button(action: send) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                startRecording()
+            } label: {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.composer, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+        }
+    }
+
+    private var recordingBar: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(Theme.danger)
+                .frame(width: 10, height: 10)
+            Text(timerText)
+                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.text)
+            Text("Recording")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+            Spacer(minLength: 4)
+            Button {
+                recorder.cancel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 32, height: 32)
+                    .background(Theme.background, in: Circle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                finishRecording()
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Theme.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Theme.composer, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    // MARK: - Actions
 
     private func send() {
         guard canSend else { return }
         onSend()
         isFocused = true
+    }
+
+    private func load(_ item: PhotosPickerItem) async {
+        defer { pickerItem = nil }
+        guard
+            let data = try? await item.loadTransferable(type: Data.self),
+            let image = UIImage(data: data)
+        else { return }
+        send(image: image)
+    }
+
+    private func send(image: UIImage) {
+        let small = image.scaledToMaxSide(1600)
+        guard let data = small.jpegData(compressionQuality: 0.75) else { return }
+        onSendPhoto(data)
+    }
+
+    private func startRecording() {
+        Task {
+            if await recorder.start() == false {
+                showingMicDenied = true
+            }
+        }
+    }
+
+    private func finishRecording() {
+        guard let result = recorder.stop() else { return }
+        onSendVoice(result.url, result.milliseconds)
     }
 }

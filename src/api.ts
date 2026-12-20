@@ -2,64 +2,61 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type {
   BootstrapResponse,
+  Message,
+  RoomSummary,
   RoomView,
   SessionInfo,
 } from "./types";
 
-// One module-level cache for decrypted media data URLs. Keyed by room + event,
-// because an edit does not change the event id of an attachment.
-const mediaCache = new Map<string, string>();
-const mediaInFlight = new Map<string, Promise<string>>();
+/// Largest file Relay sends. The Supabase bucket stops at the same size.
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+// Links to stored files live one hour. Keep them a little shorter.
+const signedLinks = new Map<string, { url: string; expires: number }>();
 
 export function clearMediaCache(): void {
-  mediaCache.clear();
-  mediaInFlight.clear();
+  signedLinks.clear();
 }
 
 export const api = {
   bootstrap: () => invoke<BootstrapResponse>("bootstrap"),
-  login: (homeserver: string, username: string, password: string) =>
-    invoke<SessionInfo>("login", { homeserver, username, password }),
-  logout: () => invoke<void>("logout"),
+  signIn: (projectUrl: string, anonKey: string, displayName: string, password: string) =>
+    invoke<SessionInfo>("sign_in", { projectUrl, anonKey, displayName, password }),
+  signOut: () => invoke<void>("sign_out"),
+  refreshRooms: () => invoke<RoomSummary[]>("refresh_rooms"),
+  createRoom: (name: string, topic: string, isPrivate: boolean, isSpace: boolean) =>
+    invoke<RoomSummary>("create_room", { request: { name, topic, isPrivate, isSpace } }),
+  joinRoom: (code: string) => invoke<RoomSummary>("join_room", { code }),
   openRoom: (roomId: string) => invoke<RoomView>("open_room", { roomId }),
-  loadOlder: (roomId: string) => invoke<boolean>("load_older", { roomId }),
-  sendMessage: (roomId: string, body: string, replyTo: string | null) =>
-    invoke<void>("send_message", { roomId, body, replyTo }),
-  editMessage: (roomId: string, eventId: string, body: string) =>
-    invoke<void>("edit_message", { roomId, eventId, body }),
-  sendTyping: (roomId: string, typing: boolean) =>
-    invoke<void>("send_typing", { roomId, typing }),
+  sendMessage: (roomId: string, body: string) =>
+    invoke<Message>("send_message", { roomId, body }),
+  retryMessage: (roomId: string, clientMsgId: string) =>
+    invoke<Message>("retry_message", { roomId, clientMsgId }),
   sendAttachment: (
     roomId: string,
-    filename: string,
+    fileName: string,
     mime: string,
     dataBase64: string,
+    durationMs: number | null,
   ) =>
-    invoke<void>("send_attachment", { roomId, filename, mime, dataBase64 }),
-  markRoomRead: (roomId: string) =>
-    invoke<void>("mark_room_read", { roomId }),
+    invoke<Message>("send_attachment", {
+      roomId,
+      fileName,
+      mime,
+      dataBase64,
+      durationMs,
+    }),
 };
 
-export async function fetchMedia(roomId: string, eventId: string): Promise<string> {
-  const key = `${roomId}\u0000${eventId}`;
-  const cached = mediaCache.get(key);
-  if (cached) return cached;
-  const inFlight = mediaInFlight.get(key);
-  if (inFlight) return inFlight;
-
-  const request = invoke<string>("get_media", { roomId, eventId })
-    .then((url) => {
-      mediaCache.set(key, url);
-      return url;
-    })
-    .finally(() => {
-      mediaInFlight.delete(key);
-    });
-  mediaInFlight.set(key, request);
-  return request;
+export async function mediaUrl(mediaPath: string): Promise<string> {
+  const hit = signedLinks.get(mediaPath);
+  if (hit && hit.expires > Date.now()) return hit.url;
+  const url = await invoke<string>("media_url", { mediaPath });
+  signedLinks.set(mediaPath, { url, expires: Date.now() + 50 * 60 * 1000 });
+  return url;
 }
 
-/** Read a browser File as bare base64 (no data: prefix). */
+/** Read a browser File as bare base64 (no `data:` prefix). */
 export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -70,6 +67,18 @@ export function fileToBase64(file: File): Promise<string> {
       resolve(comma >= 0 ? result.slice(comma + 1) : result);
     };
     reader.readAsDataURL(file);
+  });
+}
+
+/// The browser knows how long an audio file is; the core does not.
+export function readAudioDurationMs(dataUrl: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    audio.onloadedmetadata = () => {
+      resolve(Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : null);
+    };
+    audio.onerror = () => resolve(null);
+    audio.src = dataUrl;
   });
 }
 

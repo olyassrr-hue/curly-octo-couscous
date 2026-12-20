@@ -73,10 +73,32 @@ pub enum SendState {
     Failed,
 }
 
+/// What a message carries besides words.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Text,
+    Image,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Audio => "audio",
+        }
+    }
+}
+
 /// One entry in the message stream.
 ///
 /// Before Supabase acknowledges it, `id` is `local:<client_msg_id>` and the
 /// state is `sending`. The saved row replaces it in place by `client_msg_id`.
+///
+/// A picture or a voice note keeps its file in Storage; `media_path` is the
+/// path inside the private bucket `chat-media`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -85,9 +107,20 @@ pub struct Message {
     pub room_id: String,
     pub author_id: String,
     pub author_name: String,
+    #[serde(default)]
     pub body: String,
     pub created_at: String,
     pub send_state: SendState,
+    #[serde(default = "default_media_kind")]
+    pub media_kind: String,
+    #[serde(default)]
+    pub media_path: Option<String>,
+    #[serde(default)]
+    pub media_duration_ms: Option<i32>,
+}
+
+fn default_media_kind() -> String {
+    "text".to_owned()
 }
 
 /// Snapshot returned when a room is opened.

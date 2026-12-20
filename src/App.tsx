@@ -1,88 +1,76 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import { api, clearMediaCache, errorText, fileToBase64 } from "./api";
+import {
+  api,
+  clearMediaCache,
+  errorText,
+  fileToBase64,
+  readAudioDurationMs,
+} from "./api";
 import ChatPane from "./components/ChatPane";
-import { ChatIcon, CloseIcon } from "./components/Icons";
+import { CloseIcon } from "./components/Icons";
 import LoginScreen from "./components/LoginScreen";
-import MemberSidebar from "./components/MemberSidebar";
-import MobileTabBar from "./components/MobileTabBar";
 import RoomList from "./components/RoomList";
-import SpaceRail from "./components/SpaceRail";
 import type {
   CoreEvent,
   MemberSummary,
   Message,
-  MobileDrawer,
-  MobileTab,
   RoomSummary,
   SessionInfo,
-  SyncPhase,
 } from "./types";
-import { roomsForSpace, sessionLabel, splitRooms } from "./utils";
+import { sortedRooms } from "./utils";
 
-const EMPTY_MESSAGES: Message[] = [];
-const EMPTY_MEMBERS: MemberSummary[] = [];
+/// The one Supabase project this build talks to. Both values are public; row
+/// level security in the database decides what a person can read.
+const DEFAULT_PROJECT_URL = "https://ivdibqyywabamypkhgox.supabase.co";
+const DEFAULT_ANON_KEY = "sb_publishable_LOVGjpwj2xq9RM0bq9atWQ_NQ80m3AH";
 
-interface Notice {
-  id: number;
-  text: string;
-  tone: "info" | "error";
+const POLL_MS = 3000;
+
+function mergeMessages(local: Message[], server: Message[]): Message[] {
+  const serverIds = new Set(server.map((message) => message.clientMsgId));
+  const pending = local.filter(
+    (message) => !serverIds.has(message.clientMsgId) && message.sendState !== "sent",
+  );
+  return [...server, ...pending];
 }
 
 export default function App() {
   const [booted, setBooted] = useState(false);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
-  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [messagesByRoom, setMessagesByRoom] = useState<Record<string, Message[]>>({});
   const [membersByRoom, setMembersByRoom] = useState<Record<string, MemberSummary[]>>({});
-  const [typingByRoom, setTypingByRoom] = useState<Record<string, MemberSummary[]>>({});
-  const [sync, setSync] = useState<{ phase: SyncPhase; detail: string | null }>({
-    phase: "connecting",
-    detail: null,
-  });
-  const [loadingRoomId, setLoadingRoomId] = useState<string | null>(null);
-  const [reachedStart, setReachedStart] = useState<Record<string, boolean>>({});
-  const [loadOlderBusy, setLoadOlderBusy] = useState(false);
-  const [replyTo, setReplyTo] = useState<Message | null>(null);
-  const [editing, setEditing] = useState<Message | null>(null);
-  const [channelListOpen, setChannelListOpen] = useState(true);
-  const [membersOpen, setMembersOpen] = useState(true);
-  const [drawer, setDrawer] = useState<MobileDrawer>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const activeRoomRef = useRef<string | null>(null);
+  activeRoomRef.current = activeRoomId;
 
-  const noticeId = useRef(0);
-  const typingTimer = useRef<number | null>(null);
-  const typingSentFor = useRef<string | null>(null);
+  const showNotice = useCallback((text: string) => setNotice(text), []);
 
-  const showNotice = useCallback((text: string, tone: Notice["tone"] = "error") => {
-    noticeId.current += 1;
-    setNotice({ id: noticeId.current, text, tone });
+  // Auto-dismiss notices.
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const loadRoom = useCallback(async (roomId: string) => {
+    try {
+      const view = await api.openRoom(roomId);
+      if (activeRoomRef.current !== roomId) return;
+      setMessagesByRoom((previous) => ({
+        ...previous,
+        [roomId]: mergeMessages(previous[roomId] ?? [], view.messages),
+      }));
+      setMembersByRoom((previous) => ({ ...previous, [roomId]: view.members }));
+    } catch {
+      // The next poll tries again; the room stays as it is.
+    }
   }, []);
 
-  const resetSessionState = useCallback(() => {
-    clearMediaCache();
-    setRooms([]);
-    setSelectedSpaceId(null);
-    setActiveRoomId(null);
-    setMessagesByRoom({});
-    setMembersByRoom({});
-    setTypingByRoom({});
-    setSync({ phase: "connecting", detail: null });
-    setLoadingRoomId(null);
-    setReachedStart({});
-    setLoadOlderBusy(false);
-    setReplyTo(null);
-    setEditing(null);
-    setChannelListOpen(true);
-    setMembersOpen(true);
-    setDrawer(null);
-  }, []);
-
-  // Register the event listener first, then restore the session, so no early
-  // rooms/session events can be missed during bootstrap.
+  // Listen for core events first, then restore the saved session.
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
@@ -91,28 +79,20 @@ export default function App() {
       switch (event.type) {
         case "sessionChanged":
           setSession(event.session);
-          if (!event.session) resetSessionState();
-          break;
-        case "syncState":
-          setSync({ phase: event.state, detail: event.detail });
           break;
         case "roomsUpdated":
-          setRooms(event.rooms);
+          setRooms(sortedRooms(event.rooms));
           break;
         case "timelineUpdated":
-          setMessagesByRoom((previous) => ({
-            ...previous,
-            [event.roomId]: event.messages,
-          }));
+          setMessagesByRoom((previous) => ({ ...previous, [event.roomId]: event.messages }));
           break;
-        case "typing":
-          setTypingByRoom((previous) => ({
-            ...previous,
-            [event.roomId]: event.users,
-          }));
+        case "membersUpdated":
+          setMembersByRoom((previous) => ({ ...previous, [event.roomId]: event.members }));
           break;
         case "error":
-          showNotice(event.message, "error");
+          showNotice(event.message);
+          break;
+        default:
           break;
       }
     }
@@ -126,13 +106,18 @@ export default function App() {
           unlisten();
           return;
         }
-        const result = await api.bootstrap();
+        const boot = await api.bootstrap();
         if (disposed) return;
-        setSession(result.session);
+        setSession(boot.session);
+        setRooms(sortedRooms(boot.rooms));
         setBooted(true);
-      } catch (bootstrapError) {
+        if (boot.authenticated) {
+          const list = await api.refreshRooms();
+          if (!disposed) setRooms(sortedRooms(list));
+        }
+      } catch (error) {
         if (disposed) return;
-        showNotice(errorText(bootstrapError), "error");
+        showNotice(errorText(error));
         setBooted(true);
       }
     })();
@@ -141,398 +126,177 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [resetSessionState, showNotice]);
+  }, [showNotice]);
 
-  // Auto-dismiss notices.
+  // Poll the open room and the room list every few seconds.
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
-
-  const { spaces, joined } = useMemo(() => splitRooms(rooms), [rooms]);
-  const visibleRooms = useMemo(
-    () => roomsForSpace(joined, selectedSpaceId),
-    [joined, selectedSpaceId],
-  );
-  const selectedSpace = useMemo(
-    () => spaces.find((space) => space.id === selectedSpaceId) ?? null,
-    [spaces, selectedSpaceId],
-  );
-  const activeRoom = useMemo(
-    () => joined.find((room) => room.id === activeRoomId) ?? null,
-    [joined, activeRoomId],
-  );
-  const activeMessages = activeRoomId
-    ? messagesByRoom[activeRoomId] ?? EMPTY_MESSAGES
-    : EMPTY_MESSAGES;
-  const activeMembers = activeRoomId
-    ? membersByRoom[activeRoomId] ?? EMPTY_MEMBERS
-    : EMPTY_MEMBERS;
-  const activeTyping = (activeRoomId ? typingByRoom[activeRoomId] ?? EMPTY_MEMBERS : EMPTY_MEMBERS)
-    .filter((user) => user.userId !== session?.userId);
-  const activeReachedStart = activeRoomId ? Boolean(reachedStart[activeRoomId]) : false;
-  const totalUnread = joined.reduce(
-    (total, room) => total + (room.id === activeRoomId ? 0 : room.unread),
-    0,
-  );
-
-  // If the selected space disappears, fall back to Home.
-  useEffect(() => {
-    if (selectedSpaceId && rooms.length > 0 && !spaces.some((space) => space.id === selectedSpaceId)) {
-      setSelectedSpaceId(null);
-    }
-  }, [rooms.length, spaces, selectedSpaceId]);
-
-  // If the active room disappears (left or removed), clear it.
-  useEffect(() => {
-    if (session && activeRoomId && rooms.length > 0 && !joined.some((room) => room.id === activeRoomId)) {
-      setActiveRoomId(null);
-      setReplyTo(null);
-      setEditing(null);
-    }
-  }, [session, activeRoomId, rooms.length, joined]);
-
-  // Pick a sensible first room once the room list arrives.
-  useEffect(() => {
-    if (!session || activeRoomId) return;
-    const candidate = roomsForSpace(joined, selectedSpaceId)[0];
-    if (candidate) {
-      setActiveRoomId(candidate.id);
-      setReplyTo(null);
-      setEditing(null);
-    }
-  }, [session, activeRoomId, joined, selectedSpaceId]);
-
-  // Open the active room (loads timeline and members, starts subscriptions).
-  useEffect(() => {
-    if (!session || !activeRoomId) return;
-    let cancelled = false;
-    const roomId = activeRoomId;
-    setLoadingRoomId(roomId);
-    api
-      .openRoom(roomId)
-      .then((view) => {
-        if (cancelled) return;
-        setMessagesByRoom((previous) => ({ ...previous, [view.roomId]: view.messages }));
-        setMembersByRoom((previous) => ({ ...previous, [view.roomId]: view.members }));
-        setLoadingRoomId(null);
-      })
-      .catch((openError: unknown) => {
-        if (cancelled) return;
-        setLoadingRoomId(null);
-        showNotice(errorText(openError), "error");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeRoomId, session, showNotice]);
-
-  // Mark the room read when it opens and whenever a new message arrives in it.
-  const lastMessageKey =
-    activeMessages.length > 0
-      ? `${activeMessages.length}:${activeMessages[activeMessages.length - 1].id}`
-      : "";
-
-  useEffect(() => {
-    if (!session || !activeRoomId || !lastMessageKey) return;
-    const roomId = activeRoomId;
-    const timer = window.setTimeout(() => {
+    if (!session) return undefined;
+    const timer = window.setInterval(() => {
       void api
-        .markRoomRead(roomId)
-        .then(() => {
-          setRooms((previous) =>
-            previous.map((room) =>
-              room.id === roomId ? { ...room, unread: 0, mentions: 0 } : room,
-            ),
-          );
-        })
+        .refreshRooms()
+        .then((list) => setRooms(sortedRooms(list)))
         .catch(() => undefined);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [session, activeRoomId, lastMessageKey]);
+      const roomId = activeRoomRef.current;
+      if (roomId) void loadRoom(roomId);
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [session, loadRoom]);
 
-  const stopTyping = useCallback((roomId?: string) => {
-    const target = roomId ?? typingSentFor.current;
-    if (typingTimer.current !== null) {
-      window.clearTimeout(typingTimer.current);
-      typingTimer.current = null;
-    }
-    if (target && typingSentFor.current === target) {
-      typingSentFor.current = null;
-      void api.sendTyping(target, false).catch(() => undefined);
-    }
-  }, []);
-
-  // Stop typing when the room changes or the app unmounts.
+  // Pick the first room once the list arrives.
   useEffect(() => {
-    return () => stopTyping();
-  }, [activeRoomId, stopTyping]);
+    if (session && !activeRoomId && rooms.length > 0) {
+      setActiveRoomId(rooms[0].id);
+    }
+  }, [session, activeRoomId, rooms]);
 
-  const notifyTyping = useCallback(() => {
-    const roomId = activeRoomId;
-    if (!roomId) return;
-    if (typingSentFor.current && typingSentFor.current !== roomId) {
-      stopTyping(typingSentFor.current);
-    }
-    if (typingSentFor.current !== roomId) {
-      typingSentFor.current = roomId;
-      void api.sendTyping(roomId, true).catch(() => undefined);
-    }
-    if (typingTimer.current !== null) window.clearTimeout(typingTimer.current);
-    typingTimer.current = window.setTimeout(() => {
-      if (typingSentFor.current === roomId) stopTyping(roomId);
-    }, 4000);
-  }, [activeRoomId, stopTyping]);
+  // Load the room when it is selected or the selection changes.
+  useEffect(() => {
+    if (session && activeRoomId) void loadRoom(activeRoomId);
+  }, [session, activeRoomId, loadRoom]);
 
   const handleLogin = useCallback(
-    async (homeserver: string, username: string, password: string) => {
-      const info = await api.login(homeserver, username, password);
+    async (projectUrl: string, anonKey: string, displayName: string, password: string) => {
+      const info = await api.signIn(projectUrl, anonKey, displayName, password);
+      clearMediaCache();
       setSession(info);
-      setSelectedSpaceId(null);
       setActiveRoomId(null);
-      setSync({ phase: "connecting", detail: null });
+      setMessagesByRoom({});
+      setMembersByRoom({});
+      const list = await api.refreshRooms();
+      setRooms(sortedRooms(list));
     },
     [],
   );
 
-  const handleLogout = useCallback(async () => {
+  const handleSignOut = useCallback(async () => {
     try {
-      await api.logout();
-    } catch (logoutError) {
-      showNotice(errorText(logoutError), "error");
+      await api.signOut();
+    } catch (error) {
+      showNotice(errorText(error));
     }
-    stopTyping();
-    resetSessionState();
+    clearMediaCache();
     setSession(null);
-  }, [resetSessionState, showNotice, stopTyping]);
+    setRooms([]);
+    setActiveRoomId(null);
+    setMessagesByRoom({});
+    setMembersByRoom({});
+  }, [showNotice]);
 
-  const handleSelectRoom = useCallback((roomId: string) => {
-    setActiveRoomId(roomId);
-    setReplyTo(null);
-    setEditing(null);
-    setDrawer(null);
-  }, []);
-
-  const handleSelectSpace = useCallback(
-    (spaceId: string | null) => {
-      setSelectedSpaceId(spaceId);
-      setDrawer((current) => (current === "spaces" ? "rooms" : current));
-      const candidates = roomsForSpace(joined, spaceId);
-      setActiveRoomId((current) => {
-        if (current && candidates.some((room) => room.id === current)) return current;
-        return candidates[0]?.id ?? null;
-      });
-      setReplyTo(null);
-      setEditing(null);
+  const handleCreateRoom = useCallback(
+    async (name: string, topic: string, isPrivate: boolean) => {
+      const room = await api.createRoom(name, topic, isPrivate, false);
+      setRooms((previous) => sortedRooms([...previous.filter((item) => item.id !== room.id), room]));
+      setActiveRoomId(room.id);
     },
-    [joined],
+    [],
   );
 
-  const handleLoadOlder = useCallback(async () => {
-    const roomId = activeRoomId;
-    if (!roomId || loadOlderBusy) return;
-    setLoadOlderBusy(true);
-    try {
-      const reached = await api.loadOlder(roomId);
-      if (reached) {
-        setReachedStart((previous) => ({ ...previous, [roomId]: true }));
-      }
-    } catch (loadError) {
-      showNotice(errorText(loadError), "error");
-    } finally {
-      setLoadOlderBusy(false);
-    }
-  }, [activeRoomId, loadOlderBusy, showNotice]);
+  const handleJoinRoom = useCallback(async (code: string) => {
+    const room = await api.joinRoom(code);
+    setRooms((previous) => sortedRooms([...previous.filter((item) => item.id !== room.id), room]));
+    setActiveRoomId(room.id);
+  }, []);
 
   const handleSend = useCallback(
     async (body: string) => {
-      const roomId = activeRoomId;
+      const roomId = activeRoomRef.current;
       if (!roomId) throw new Error("Open a room first.");
-      stopTyping(roomId);
-
-      if (editing) {
-        if (!editing.eventId) throw new Error("This message is still sending. Try again in a moment.");
-        await api.editMessage(roomId, editing.eventId, body);
-        setEditing(null);
-        setReplyTo(null);
-        return;
-      }
-
-      await api.sendMessage(roomId, body, replyTo?.eventId ?? null);
-      setReplyTo(null);
+      const saved = await api.sendMessage(roomId, body);
+      setMessagesByRoom((previous) => ({
+        ...previous,
+        [roomId]: mergeMessages(previous[roomId] ?? [], [saved]),
+      }));
     },
-    [activeRoomId, editing, replyTo, stopTyping],
+    [],
   );
 
   const handleUpload = useCallback(
     async (file: File) => {
-      const roomId = activeRoomId;
+      const roomId = activeRoomRef.current;
       if (!roomId) throw new Error("Open a room first.");
+      const mime = (file.type || "").toLowerCase();
+      if (!mime.startsWith("image/") && !mime.startsWith("audio/")) {
+        throw new Error("Pick a picture or a voice note.");
+      }
       const dataBase64 = await fileToBase64(file);
-      await api.sendAttachment(
-        roomId,
-        file.name,
-        file.type || "application/octet-stream",
-        dataBase64,
-      );
-      setReplyTo(null);
+      const durationMs = mime.startsWith("audio/")
+        ? await readAudioDurationMs(`data:${mime};base64,${dataBase64}`)
+        : null;
+      const saved = await api.sendAttachment(roomId, file.name, mime, dataBase64, durationMs);
+      setMessagesByRoom((previous) => ({
+        ...previous,
+        [roomId]: mergeMessages(previous[roomId] ?? [], [saved]),
+      }));
     },
-    [activeRoomId],
+    [],
   );
 
-  const handleReply = useCallback((message: Message) => {
-    setEditing(null);
-    setReplyTo(message);
-  }, []);
-
-  const handleEdit = useCallback((message: Message) => {
-    setReplyTo(null);
-    setEditing(message);
-  }, []);
-
-  const handleCancelReply = useCallback(() => setReplyTo(null), []);
-  const handleCancelEdit = useCallback(() => setEditing(null), []);
-
-  const handleMobileTab = useCallback(
-    (tab: MobileTab) => {
-      if (tab === "chat") setDrawer(null);
-      else if (tab === "spaces") setDrawer("spaces");
-      else if (tab === "rooms") setDrawer("rooms");
-      else setDrawer(activeRoom ? "members" : "rooms");
+  const handleRetry = useCallback(
+    async (message: Message) => {
+      try {
+        const saved = await api.retryMessage(message.roomId, message.clientMsgId);
+        setMessagesByRoom((previous) => ({
+          ...previous,
+          [message.roomId]: (previous[message.roomId] ?? []).map((item) =>
+            item.clientMsgId === saved.clientMsgId ? saved : item,
+          ),
+        }));
+      } catch (error) {
+        showNotice(errorText(error));
+      }
     },
-    [activeRoom],
+    [showNotice],
   );
-
-  const mobileTab: MobileTab =
-    drawer === "spaces"
-      ? "spaces"
-      : drawer === "rooms"
-        ? "rooms"
-        : drawer === "members" && activeRoom
-          ? "members"
-          : "chat";
 
   if (!booted) {
     return (
-      <div className="splash">
-        <div className="splash-mark">
-          <ChatIcon size={36} />
-        </div>
-        <div className="splash-name">Relay</div>
-        <div className="splash-status" role="status">
-          <span className="spinner spinner-small" /> Opening Relay…
-        </div>
+      <div className="relay-splash">
+        <span className="spinner" />
+        <span>Opening Relay…</span>
       </div>
     );
   }
 
-  if (!session) {
-    return (
-      <>
-        <LoginScreen onLogin={handleLogin} />
-        {notice ? (
-          <div className={`toast toast-${notice.tone}`} role="alert">
-            <span className="toast-text">{notice.text}</span>
-            <button
-              type="button"
-              className="icon-btn icon-btn-small"
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss message"
-            >
-              <CloseIcon size={15} />
-            </button>
-          </div>
-        ) : null}
-      </>
-    );
-  }
-
-  const shellClasses = [
-    "app-shell",
-    channelListOpen ? "" : "channels-collapsed",
-    membersOpen ? "" : "members-collapsed",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const activeRoom = rooms.find((room) => room.id === activeRoomId) ?? null;
 
   return (
     <>
-      <div className={shellClasses}>
-        <SpaceRail
-          rooms={rooms}
-          spaces={spaces}
-          selectedSpaceId={selectedSpaceId}
-          onSelectSpace={handleSelectSpace}
-          drawerOpen={drawer === "spaces"}
-          onCloseDrawer={() => setDrawer(null)}
-          sessionName={sessionLabel(session)}
-          sessionUserId={session.userId}
-        />
-
-        <RoomList
-          rooms={visibleRooms}
-          space={selectedSpace}
-          activeRoomId={activeRoomId}
-          onSelectRoom={handleSelectRoom}
-          drawerOpen={drawer === "rooms"}
-          onCloseDrawer={() => setDrawer(null)}
-          session={session}
-        />
-
-        <ChatPane
-          room={activeRoom}
-          session={session}
-          sync={sync}
-          messages={activeMessages}
-          typingUsers={activeTyping}
-          loadingRoom={loadingRoomId === activeRoomId}
-          loadOlderBusy={loadOlderBusy}
-          reachedStart={activeReachedStart}
-          replyTo={replyTo}
-          editing={editing}
-          channelListOpen={channelListOpen}
-          membersOpen={membersOpen}
-          onToggleChannels={() => setChannelListOpen((open) => !open)}
-          onToggleMembers={() => setMembersOpen((open) => !open)}
-          onOpenRooms={() => setDrawer("rooms")}
-          onLoadOlder={() => void handleLoadOlder()}
-          onReply={handleReply}
-          onEdit={handleEdit}
-          onCancelReply={handleCancelReply}
-          onCancelEdit={handleCancelEdit}
-          onSend={handleSend}
-          onUpload={handleUpload}
-          onTyping={notifyTyping}
-          onStopTyping={() => stopTyping()}
-          onLogout={handleLogout}
-          onError={(text) => showNotice(text, "error")}
-        />
-
-        <MemberSidebar
-          roomName={activeRoom?.name ?? null}
-          members={activeMembers}
-          typingUsers={activeTyping}
-          encrypted={activeRoom?.isEncrypted ?? false}
-          drawerOpen={drawer === "members" && Boolean(activeRoom)}
-          onCloseDrawer={() => setDrawer(null)}
-        />
-
-        {drawer ? (
-          <button
-            type="button"
-            className="drawer-backdrop"
-            aria-label="Close panel"
-            onClick={() => setDrawer(null)}
+      {session ? (
+        <div className="relay-shell">
+          <RoomList
+            rooms={rooms.filter((room) => !room.isSpace)}
+            activeRoomId={activeRoomId}
+            onSelectRoom={setActiveRoomId}
+            onCreateRoom={handleCreateRoom}
+            onJoinRoom={handleJoinRoom}
+            onError={showNotice}
           />
-        ) : null}
-
-        <MobileTabBar active={mobileTab} unread={totalUnread} onSelect={handleMobileTab} />
-      </div>
+          <ChatPane
+            room={activeRoom}
+            session={session}
+            messages={activeRoomId ? messagesByRoom[activeRoomId] ?? [] : []}
+            members={activeRoomId ? membersByRoom[activeRoomId] ?? [] : []}
+            onSend={handleSend}
+            onUpload={handleUpload}
+            onRetry={(message) => void handleRetry(message)}
+            onCopyCode={(code) => {
+              void navigator.clipboard?.writeText(code).catch(() => undefined);
+            }}
+            onSignOut={() => void handleSignOut()}
+            onError={showNotice}
+          />
+        </div>
+      ) : (
+        <LoginScreen
+          defaultProjectUrl={DEFAULT_PROJECT_URL}
+          defaultAnonKey={DEFAULT_ANON_KEY}
+          onLogin={handleLogin}
+        />
+      )}
 
       {notice ? (
-        <div className={`toast toast-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
-          <span className="toast-text">{notice.text}</span>
+        <div className="relay-toast" role="alert">
+          <span>{notice}</span>
           <button
             type="button"
             className="icon-btn icon-btn-small"

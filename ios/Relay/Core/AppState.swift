@@ -16,6 +16,7 @@ final class AppState: ObservableObject {
     @Published var activeRoomId: String?
     @Published var errorMessage: String?
     @Published private(set) var isWorking = false
+    @Published private(set) var isUploadingFile = false
 
     private var bridge: RelayCoreBridge?
     private var started = false
@@ -64,9 +65,14 @@ final class AppState: ObservableObject {
         UserDefaults.standard.string(forKey: Storage.displayName) ?? ""
     }
 
-    /// First run: store the Supabase project, make the anonymous user and save
-    /// the name.
-    func connect(projectURL: String, anonKey: String, displayName: String) async {
+    /// First run: store the Supabase project, then sign in with the name and
+    /// the password. A name the project has not seen yet makes the account.
+    func connect(
+        projectURL: String,
+        anonKey: String,
+        displayName: String,
+        password: String
+    ) async {
         guard !isWorking, let bridge else { return }
         isWorking = true
         defer { isWorking = false }
@@ -75,11 +81,13 @@ final class AppState: ObservableObject {
             let url = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = anonKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let secret = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
             let info: SessionInfo = try await bridge.request("signIn", [
                 "projectUrl": url,
                 "anonKey": key,
                 "displayName": name,
+                "password": secret,
             ])
 
             UserDefaults.standard.set(url, forKey: Storage.projectURL)
@@ -235,6 +243,68 @@ final class AppState: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Pictures and voice notes
+
+    /// Short-lived links to stored files, kept until shortly before they die.
+    private var signedLinks: [String: (url: URL, expires: Date)] = [:]
+
+    func mediaURL(_ path: String) async -> URL? {
+        if let hit = signedLinks[path], hit.expires > Date() {
+            return hit.url
+        }
+        guard let bridge else { return nil }
+        do {
+            let text: String = try await bridge.request("mediaUrl", ["mediaPath": path])
+            guard let url = URL(string: text) else { return nil }
+            signedLinks[path] = (url, Date().addingTimeInterval(3000))
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Writes the picture to a temporary file, lets the core upload it and
+    /// post the message, then removes the file.
+    func sendPhoto(_ data: Data, in roomId: String) async {
+        guard let bridge else { return }
+        isUploadingFile = true
+        defer { isUploadingFile = false }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay-\(UUID().uuidString).jpg")
+        do {
+            try data.write(to: url, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let message: ChatMessage = try await bridge.request("sendMedia", [
+                "roomId": roomId,
+                "kind": MediaKind.image.rawValue,
+                "filePath": url.path,
+                "contentType": "image/jpeg",
+            ])
+            merge(message, into: roomId)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func sendVoiceNote(_ fileURL: URL, durationMs: Int, in roomId: String) async {
+        guard let bridge else { return }
+        isUploadingFile = true
+        defer { isUploadingFile = false }
+        do {
+            let message: ChatMessage = try await bridge.request("sendMedia", [
+                "roomId": roomId,
+                "kind": MediaKind.audio.rawValue,
+                "filePath": fileURL.path,
+                "contentType": "audio/mp4",
+                "durationMs": durationMs,
+            ])
+            merge(message, into: roomId)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        try? FileManager.default.removeItem(at: fileURL)
     }
 
     // MARK: - Core events

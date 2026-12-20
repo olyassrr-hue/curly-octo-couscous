@@ -1,11 +1,4 @@
-import type { RoomSummary, SessionInfo } from "./types";
-
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-
-export function localpart(userId: string): string {
-  const match = /^@([^:]+):/.exec(userId);
-  return match ? match[1] : userId;
-}
+import type { Message, RoomSummary, SessionInfo } from "./types";
 
 export function initials(name: string): string {
   const words = name
@@ -18,7 +11,7 @@ export function initials(name: string): string {
   return (first + last).toUpperCase().slice(0, 2);
 }
 
-/** Stable, readable avatar gradient chosen from a name or id. */
+/** Stable, readable avatar colour chosen from a name or id. */
 export function avatarHue(seed: string): number {
   let hash = 0;
   for (let i = 0; i < seed.length; i++) {
@@ -27,22 +20,21 @@ export function avatarHue(seed: string): number {
   return Math.abs(hash) % 360;
 }
 
-export function formatBytes(bytes: number | null): string {
-  if (bytes === null || bytes === undefined) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+export function dateOf(iso: string | null): Date | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
-export function formatTime(timestampMs: number): string {
-  return new Date(timestampMs).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+export function formatTime(iso: string): string {
+  const date = dateOf(iso);
+  if (!date) return "";
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-export function formatDayLabel(timestampMs: number): string {
-  const date = new Date(timestampMs);
+export function formatDayLabel(iso: string): string {
+  const date = dateOf(iso);
+  if (!date) return "";
   const today = new Date();
   const yesterday = new Date();
   yesterday.setDate(today.getDate() - 1);
@@ -52,51 +44,46 @@ export function formatDayLabel(timestampMs: number): string {
     weekday: "long",
     month: "short",
     day: "numeric",
-    year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
   });
 }
 
-export function formatFullTime(timestampMs: number): string {
-  const date = new Date(timestampMs);
-  return `${formatDayLabel(timestampMs)} at ${date.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  })}`;
-}
-
-export function sameDay(a: number, b: number): boolean {
-  return new Date(a).toDateString() === new Date(b).toDateString();
+export function sameDay(a: string, b: string): boolean {
+  const first = dateOf(a);
+  const second = dateOf(b);
+  if (!first || !second) return true;
+  return first.toDateString() === second.toDateString();
 }
 
 export function sessionLabel(session: SessionInfo): string {
-  return session.displayName?.trim() || localpart(session.userId);
+  return session.displayName?.trim() || "Me";
 }
 
-/** Spaces first (from core), non-space rooms grouped for the channel list. */
-export function splitRooms(rooms: RoomSummary[]): {
-  spaces: RoomSummary[];
-  joined: RoomSummary[];
-} {
-  const spaces: RoomSummary[] = [];
-  const joined: RoomSummary[] = [];
-  for (const room of rooms) {
-    if (room.isSpace) spaces.push(room);
-    else joined.push(room);
+export function durationText(ms: number | null): string {
+  const seconds = Math.max(0, Math.round((ms ?? 0) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** Short line under a room name in the list. */
+export function roomPreview(room: RoomSummary): string {
+  if (room.lastMessage && room.lastMessage.trim().length > 0) {
+    const text = room.lastMessage.replace(/\s+/g, " ").trim();
+    return text.length > 64 ? `${text.slice(0, 64)}…` : text;
   }
-  return { spaces, joined };
+  return room.topic?.trim() || "No messages yet";
 }
 
-export function roomsForSpace(
-  joined: RoomSummary[],
-  spaceId: string | null,
-): RoomSummary[] {
-  if (spaceId === null) return joined;
-  return joined.filter((room) => room.parentSpaceIds.includes(spaceId));
+export function messageSummary(message: Message): string {
+  if (message.body.trim().length > 0) return message.body;
+  if (message.mediaKind === "image") return "Picture";
+  if (message.mediaKind === "audio") return "Voice note";
+  return "Message";
 }
 
-export function typingLabel(names: string[]): string {
-  if (names.length === 0) return "";
-  if (names.length === 1) return `${names[0]} is typing`;
-  if (names.length === 2) return `${names[0]} and ${names[1]} are typing`;
-  return `${names[0]} and ${names.length - 1} others are typing`;
+export function sortedRooms(rooms: RoomSummary[]): RoomSummary[] {
+  return [...rooms].sort((left, right) => {
+    const leftTime = dateOf(left.lastActivity)?.getTime() ?? 0;
+    const rightTime = dateOf(right.lastActivity)?.getTime() ?? 0;
+    if (leftTime !== rightTime) return rightTime - leftTime;
+    return left.name.localeCompare(right.name);
+  });
 }

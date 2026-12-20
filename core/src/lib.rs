@@ -19,11 +19,13 @@ pub use error::CoreError;
 pub use events::CoreEvent;
 pub use ffi::{relay_core_call, RelayEventCallback};
 pub use model::{
-    BootstrapResponse, CreateRoomRequest, MemberSummary, Message, RoomSummary, RoomView, SendState,
-    SessionInfo, SyncPhase,
+    BootstrapResponse, CreateRoomRequest, MediaKind, MemberSummary, Message, RoomSummary, RoomView,
+    SendState, SessionInfo, SyncPhase,
 };
 
 /// Largest text message accepted from the composer (bytes of UTF-8).
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// Largest picture or voice note accepted (bytes). Matches the bucket limit.
+pub const MAX_MEDIA_BYTES: u64 = 25 * 1024 * 1024;
 /// Version of the core API. Raised when a method or a snapshot shape changes.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;

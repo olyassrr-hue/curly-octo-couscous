@@ -22,6 +22,12 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a picture to send in a room.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Record a voice note to send in a room.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Pick a picture to send in a room.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIUserInterfaceStyle</key>

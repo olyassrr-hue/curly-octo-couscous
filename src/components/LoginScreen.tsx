@@ -4,14 +4,29 @@ import { errorText } from "../api";
 import { ChatIcon, EyeIcon, EyeOffIcon, LockIcon } from "./Icons";
 
 interface LoginScreenProps {
-  onLogin: (homeserver: string, username: string, password: string) => Promise<void>;
+  defaultProjectUrl: string;
+  defaultAnonKey: string;
+  onLogin: (
+    projectUrl: string,
+    anonKey: string,
+    displayName: string,
+    password: string,
+  ) => Promise<void>;
 }
 
-export default function LoginScreen({ onLogin }: LoginScreenProps) {
-  const [homeserver, setHomeserver] = useState("https://matrix.org");
-  const [username, setUsername] = useState("");
+/// Name and password only. The project URL and the publishable key are already
+/// filled in, and are shown only when the person opens "Supabase project".
+export default function LoginScreen({
+  defaultProjectUrl,
+  defaultAnonKey,
+  onLogin,
+}: LoginScreenProps) {
+  const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
+  const [projectUrl, setProjectUrl] = useState(defaultProjectUrl);
+  const [anonKey, setAnonKey] = useState(defaultAnonKey);
   const [showPassword, setShowPassword] = useState(false);
+  const [showProject, setShowProject] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -21,7 +36,12 @@ export default function LoginScreen({ onLogin }: LoginScreenProps) {
     setError(null);
     setBusy(true);
     try {
-      await onLogin(homeserver.trim(), username.trim(), password);
+      await onLogin(
+        projectUrl.trim(),
+        anonKey.trim(),
+        displayName.trim(),
+        password.trim(),
+      );
     } catch (loginError) {
       setError(errorText(loginError));
     } finally {
@@ -37,64 +57,41 @@ export default function LoginScreen({ onLogin }: LoginScreenProps) {
           <ChatIcon size={34} />
         </div>
         <h1 className="login-brand">Relay</h1>
-        <p className="login-tagline">
-          Your Matrix rooms, in a fast chat app that feels like home.
-        </p>
+        <p className="login-tagline">Chat with your people. No server to run.</p>
         <ul className="login-points">
           <li>
             <span className="point-dot" />
-            Encrypted rooms and direct messages
+            Rooms with a name, a topic and an invite code
           </li>
           <li>
             <span className="point-dot" />
-            Replies, edits, files and live typing
+            Pictures, voice notes and text messages
           </li>
           <li>
             <span className="point-dot" />
-            One app for Linux, Windows and iPhone
+            One app for Windows, Linux, macOS and iPhone
           </li>
         </ul>
-        <p className="login-footnote">Built on Matrix. Your server, your account.</p>
+        <p className="login-footnote">Built on Supabase. Your project, your rooms.</p>
       </section>
 
       <section className="login-card-wrap">
         <form className="login-card" onSubmit={handleSubmit}>
           <div className="login-card-head">
-            <h2>Welcome back</h2>
-            <p>Sign in with your Matrix account.</p>
+            <h2>Start chatting</h2>
+            <p>A new name makes a new account. No email.</p>
           </div>
 
           <label className="field">
-            <span className="field-label">Homeserver</span>
-            <input
-              className="input"
-              type="url"
-              inputMode="url"
-              name="homeserver"
-              value={homeserver}
-              onChange={(event) => setHomeserver(event.target.value)}
-              placeholder="https://matrix.org"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              required
-              disabled={busy}
-            />
-          </label>
-
-          <label className="field">
-            <span className="field-label">Username</span>
+            <span className="field-label">Your name</span>
             <input
               className="input"
               type="text"
-              name="username"
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-              placeholder="alice"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              autoComplete="username"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              placeholder="Ada"
+              autoComplete="nickname"
+              maxLength={32}
               required
               disabled={busy}
             />
@@ -106,11 +103,11 @@ export default function LoginScreen({ onLogin }: LoginScreenProps) {
               <input
                 className="input"
                 type={showPassword ? "text" : "password"}
-                name="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
-                placeholder="Your password"
+                placeholder="At least 6 characters"
                 autoComplete="current-password"
+                minLength={6}
                 required
                 disabled={busy}
               />
@@ -127,25 +124,66 @@ export default function LoginScreen({ onLogin }: LoginScreenProps) {
             </div>
           </label>
 
+          <button
+            className="link-button"
+            type="button"
+            onClick={() => setShowProject((open) => !open)}
+          >
+            {showProject ? "Hide Supabase project" : "Supabase project"}
+          </button>
+
+          {showProject ? (
+            <>
+              <label className="field">
+                <span className="field-label">Project URL</span>
+                <input
+                  className="input"
+                  type="url"
+                  value={projectUrl}
+                  onChange={(event) => setProjectUrl(event.target.value)}
+                  placeholder="https://abcd.supabase.co"
+                  spellCheck={false}
+                  disabled={busy}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Publishable key</span>
+                <input
+                  className="input"
+                  type="password"
+                  value={anonKey}
+                  onChange={(event) => setAnonKey(event.target.value)}
+                  placeholder="sb_publishable_..."
+                  spellCheck={false}
+                  disabled={busy}
+                />
+              </label>
+            </>
+          ) : null}
+
           {error ? (
             <div className="form-error" role="alert">
               {error}
             </div>
           ) : null}
 
-          <button className="btn btn-primary btn-block btn-large" type="submit" disabled={busy}>
+          <button
+            className="btn btn-primary btn-block btn-large"
+            type="submit"
+            disabled={busy || displayName.trim().length < 2 || password.trim().length < 6}
+          >
             {busy ? (
               <>
                 <span className="spinner spinner-small" /> Signing in…
               </>
             ) : (
-              "Sign in"
+              "Start chatting"
             )}
           </button>
 
           <p className="login-privacy">
             <LockIcon size={14} />
-            Your password goes only to your homeserver. Relay keeps your session on this device.
+            The same name and password get your account back on another computer.
           </p>
         </form>
       </section>

@@ -5,6 +5,7 @@ struct ChatView: View {
     let room: RoomSummary
 
     @EnvironmentObject private var app: AppState
+    @StateObject private var voice = VoicePlayer()
     @State private var draft = ""
     @State private var copied = false
     @FocusState private var composerFocused: Bool
@@ -37,14 +38,24 @@ struct ChatView: View {
                 text: $draft,
                 isFocused: $composerFocused,
                 placeholder: "Message #\(room.name)",
-                onSend: send
+                isBusy: app.isUploadingFile,
+                onSend: send,
+                onSendPhoto: { data in
+                    Task { await app.sendPhoto(data, in: room.id) }
+                },
+                onSendVoice: { url, durationMs in
+                    Task { await app.sendVoiceNote(url, durationMs: durationMs, in: room.id) }
+                }
             )
         }
         .toolbar(.hidden, for: .navigationBar)
         .task(id: room.id) {
             await app.open(roomId: room.id)
         }
-        .onDisappear { app.closeRoom() }
+        .onDisappear {
+            app.closeRoom()
+            voice.stop()
+        }
     }
 
     // MARK: - Header
@@ -143,6 +154,7 @@ struct ChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.chat)
+            .environmentObject(voice)
             .onAppear { scrollToBottom(proxy, animated: false) }
             .onChange(of: messages.count) { _ in scrollToBottom(proxy, animated: true) }
             .onChange(of: messages.last?.id) { _ in scrollToBottom(proxy, animated: true) }

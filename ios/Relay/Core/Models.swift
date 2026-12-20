@@ -50,6 +50,14 @@ enum SendState: String, Codable {
     case failed
 }
 
+/// What a message carries besides words: nothing, one picture or one voice
+/// note. The file lives in the private Supabase bucket `chat-media`.
+enum MediaKind: String, Codable {
+    case text
+    case image
+    case audio
+}
+
 struct ChatMessage: Codable, Identifiable, Equatable {
     let id: String
     let clientMsgId: String
@@ -59,8 +67,19 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     let body: String
     let createdAt: String
     var sendState: SendState
+    var mediaKind: String = MediaKind.text.rawValue
+    var mediaPath: String?
+    var mediaDurationMs: Int?
 
     var date: Date { RelayDate.parse(createdAt) ?? .distantPast }
+    var kind: MediaKind { MediaKind(rawValue: mediaKind) ?? .text }
+
+    var isImage: Bool { kind == .image && mediaPath != nil }
+    var isAudio: Bool { kind == .audio && mediaPath != nil }
+    var durationText: String {
+        let seconds = max(0, (mediaDurationMs ?? 0) / 1000)
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
 }
 
 struct RoomView: Codable {

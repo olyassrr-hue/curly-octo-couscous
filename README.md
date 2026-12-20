@@ -7,11 +7,14 @@ you do not run a server of your own.
 - Rooms with a name, a topic and a private switch.
 - A room list, a message stream and a member list.
 - An invite code for every room, so other people can join.
+- Pictures from the library, the camera, and voice notes.
 - A message shows a clock while it sends and a Retry button if it fails.
 - No webview, no HTML/JS/CSS, no Matrix code, no third-party iOS packages.
 
-There is no login screen. The app makes one anonymous user per phone, so you only
-type your name. Rooms and messages live in your own Supabase project.
+People sign in with a **name and a password**. There is no email. The app turns
+the name into one internal address (`u<hex>@relay.chat`) and Supabase holds the
+password, so the same name and password reach the same account on a new phone.
+Rooms and messages live in your own Supabase project.
 
 ## Set up Supabase (one time, about 5 minutes)
 
@@ -19,9 +22,13 @@ type your name. Rooms and messages live in your own Supabase project.
 2. Tap **New project**. Give it a name and a database password. Wait about 2 minutes.
 3. Open **SQL Editor**, tap **New query**, paste all of
    [`supabase/migrations/20261220000000_init.sql`](supabase/migrations/20261220000000_init.sql) and tap **Run**. It must say `Success`.
-4. Open **Authentication**, then **Providers**, and turn on **Anonymous sign-ins**.
-   The app needs this to make your user.
-5. Open **Project Settings**, then **API**. Copy two values:
+   Then do the same with
+   [`supabase/migrations/20261220100000_media.sql`](supabase/migrations/20261220100000_media.sql).
+   That one makes the private bucket for pictures and voice notes.
+4. Open **Authentication**, then **Sign In / Providers**, then **Email**. Turn
+   **off** **Confirm email** and tap **Save**. People have no email, so the
+   project must not wait for a confirmation link.
+5. Open **Project Settings**, then **API keys**. Copy two values:
    - **Project URL**, like `https://abcd.supabase.co`
    - **anon public** key (the long key, not the service key)
 
@@ -41,18 +48,24 @@ will not install the app.
 
 ## First launch
 
-Fill in three things:
+Type two things:
 
-- **Your name**: the name other people see.
-- **Project URL**: the value from step 5.
-- **Anon public key**: the value from step 5.
+- **Your name**: the name other people see. A new name makes a new account.
+- **Password**: at least 6 characters.
 
-Tap **Start chatting**. The app saves all three values, so the next launch goes
-straight to your rooms.
+The project URL and the publishable key are already filled in. Tap **Start
+chatting**. The app saves the project, the name and the tokens, so the next
+launch goes straight to your rooms.
+
+On a new phone, type the same name and password to get the same account back.
+There is no password reset, because there is no email: pick a password you keep.
 
 Then use the **+** button in the Rooms tab. Give the room a name, choose private or
 not, and tap **Create room**. The invite code is in the People tab and in the **⋯**
 menu of the chat. Send that code to a friend so they can tap **Join with code**.
+
+In the chat, the **+** button sends a picture from the library or the camera. The
+microphone button records a voice note when the message box is empty.
 
 ## How it is built
 
@@ -113,10 +126,34 @@ const char *relay_core_version(void);
 `relay_core_call` blocks and returns `{"ok":true,"data":...}` or
 `{"ok":false,"error":"..."}`. Methods: `bootstrap`, `configure`, `session`,
 `signIn`, `signOut`, `rooms`, `refreshRooms`, `createRoom`, `joinRoom`, `openRoom`,
-`loadOlder`, `members`, `sendMessage`, `retryMessage`, `protocolVersion`.
+`loadOlder`, `members`, `sendMessage`, `sendMedia`, `mediaUrl`, `retryMessage`,
+`protocolVersion`.
+
+`sendMedia` takes `{roomId, kind, filePath, contentType, durationMs}` where `kind`
+is `image` or `audio` and `filePath` is a local temporary file. The core uploads
+the file to the private bucket and posts the row in one call. `mediaUrl` turns the
+stored path into a link that lives one hour.
 
 Events (`type` field): `sessionChanged`, `syncState`, `roomsUpdated`,
 `timelineUpdated`, `membersUpdated`, `error`.
+
+## Desktop installers
+
+The desktop app is the Tauri shell in `src-tauri/` with the React screens in
+`src/`. It talks to the same Supabase project as the iPhone app, so a room made
+on either one shows on both.
+
+1. Open **Actions**, then **Desktop installers**.
+2. Tap **Run workflow**, keep branch `main`, tap the green button. Wait about 15 minutes.
+3. Open the finished run. Download the artifact for your computer:
+   - **relay-desktop-ubuntu-22.04**: `.deb` (Debian, Ubuntu) and `.AppImage` (any Linux)
+   - **relay-desktop-windows-latest**: `.exe` installer
+   - **relay-desktop-macos-latest**: `.dmg` (Apple Silicon)
+4. Install it, then open Relay. Type a name and a password.
+
+The installers are not signed with a paid certificate, so Windows and macOS may
+ask for an extra yes. Use **More info**, then **Run anyway** on Windows, or
+Control-click the app and choose **Open** on macOS.
 
 ## Build it yourself on a Mac (optional)
 
@@ -136,5 +173,6 @@ Pick your Apple team in the **Signing** tab, then press **Run**.
 
 - Voice and video calls need a media service such as LiveKit or Agora.
 - Push notifications need an Apple developer account and a Supabase edge function.
-- Pictures and files in messages.
+- A password reset. Without an email there is no link to send, so a forgotten
+  password means a new name.
 - The desktop UI in `src/` still targets the old self-hosted command names.

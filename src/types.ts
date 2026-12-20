@@ -2,73 +2,51 @@
 
 export interface SessionInfo {
   userId: string;
-  displayName: string | null;
-  homeserver: string;
+  displayName: string;
+  projectUrl: string;
   deviceId: string;
 }
 
 export interface BootstrapResponse {
+  configured: boolean;
   authenticated: boolean;
   session: SessionInfo | null;
+  rooms: RoomSummary[];
 }
 
 export interface RoomSummary {
   id: string;
   name: string;
   topic: string | null;
-  avatarUrl: string | null;
+  isPrivate: boolean;
   isSpace: boolean;
-  isDirect: boolean;
-  isEncrypted: boolean;
-  unread: number;
-  mentions: number;
-  members: number;
+  inviteCode: string;
+  memberCount: number;
   lastMessage: string | null;
-  lastActivityTs: number | null;
-  parentSpaceIds: string[];
+  lastActivity: string | null;
 }
 
 export interface MemberSummary {
   userId: string;
   displayName: string;
-  avatarUrl: string | null;
   isOwn: boolean;
 }
 
-export type AttachmentKind = "image" | "video" | "audio" | "file";
 export type SendState = "sending" | "sent" | "failed";
-
-export interface Attachment {
-  kind: AttachmentKind;
-  filename: string;
-  mime: string | null;
-  size: number | null;
-  width: number | null;
-  height: number | null;
-}
-
-export interface ReplyPreview {
-  eventId: string;
-  senderName: string;
-  body: string;
-  attachmentKind: AttachmentKind | null;
-}
+export type MediaKind = "text" | "image" | "audio";
 
 export interface Message {
   id: string;
-  eventId: string | null;
-  senderId: string;
-  senderName: string;
+  clientMsgId: string;
+  roomId: string;
+  authorId: string;
+  authorName: string;
   body: string;
-  isEmote: boolean;
-  isEdited: boolean;
-  isOwn: boolean;
-  timestampMs: number;
-  replyTo: ReplyPreview | null;
-  attachment: Attachment | null;
+  createdAt: string;
   sendState: SendState;
-  isRedacted: boolean;
-  isUndecryptable: boolean;
+  mediaKind: MediaKind;
+  mediaPath: string | null;
+  mediaDurationMs: number | null;
 }
 
 export interface RoomView {
@@ -77,15 +55,12 @@ export interface RoomView {
   members: MemberSummary[];
 }
 
-export type SyncPhase = "connecting" | "syncing" | "error";
+export type SyncPhase = "offline" | "connecting" | "connected" | "error";
 
 export type CoreEvent =
   | { type: "sessionChanged"; session: SessionInfo | null }
   | { type: "syncState"; state: SyncPhase; detail: string | null }
   | { type: "roomsUpdated"; rooms: RoomSummary[] }
   | { type: "timelineUpdated"; roomId: string; messages: Message[] }
-  | { type: "typing"; roomId: string; users: MemberSummary[] }
+  | { type: "membersUpdated"; roomId: string; members: MemberSummary[] }
   | { type: "error"; message: string };
-
-export type MobileTab = "spaces" | "rooms" | "chat" | "members";
-export type MobileDrawer = "spaces" | "rooms" | "members" | null;

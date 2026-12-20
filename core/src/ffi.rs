@@ -90,7 +90,7 @@ pub unsafe extern "C" fn relay_string_free(value: *mut c_char) {
 /// Protocol version understood by this core.
 #[no_mangle]
 pub extern "C" fn relay_core_version() -> *const c_char {
-    const VERSION: &str = "2\0";
+    const VERSION: &str = "3\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -221,6 +221,24 @@ impl RelayCore {
                     let room_id = string_arg(&args, "roomId")?;
                     let client_msg_id = string_arg(&args, "clientMsgId")?;
                     to_value(core.retry_message(&room_id, &client_msg_id).await?)
+                }
+                "sendMedia" => {
+                    let room_id = string_arg(&args, "roomId")?;
+                    let kind = string_arg(&args, "kind")?;
+                    let file_path = string_arg(&args, "filePath")?;
+                    let content_type = string_arg(&args, "contentType")?;
+                    let duration_ms = args
+                        .get("durationMs")
+                        .and_then(Value::as_i64)
+                        .map(|value| value as i32);
+                    to_value(
+                        core.send_media(&room_id, &kind, &file_path, &content_type, duration_ms)
+                            .await?,
+                    )
+                }
+                "mediaUrl" => {
+                    let media_path = string_arg(&args, "mediaPath")?;
+                    to_value(core.media_url(&media_path).await?)
                 }
                 "protocolVersion" => Ok(json!(PROTOCOL_VERSION)),
                 other => Err(CoreError::invalid(format!("Unknown method: {other}"))),

@@ -50,6 +50,8 @@ pub fn run() {
             commands::members,
             commands::send_message,
             commands::retry_message,
+            commands::send_attachment,
+            commands::media_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Relay");

@@ -1,7 +1,12 @@
-//! Supabase transport: anonymous auth (`/auth/v1`) and PostgREST (`/rest/v1`).
+//! Supabase transport: name + password auth (`/auth/v1`), PostgREST
+//! (`/rest/v1`) and Storage (`/storage/v1`).
 //!
-//! Every call is plain HTTPS. The anon public key is safe in the app; the row
+//! Every call is plain HTTPS. The publishable key is safe in the app; the row
 //! level security rules in `supabase/migrations` decide what a person can read.
+//!
+//! A person has no email. The app turns the name into one fixed internal
+//! address (`u<hex>@relay.chat`) and Supabase holds the password. The person
+//! never sees the address.
 
 use std::time::Duration;
 
@@ -13,6 +18,12 @@ use crate::{
     error::CoreError,
     model::{CreateRoomRequest, MemberSummary, Message, RoomSummary, SendState},
 };
+
+/// Suffix of the internal address made from the name. Supabase rejects some
+/// made-up domains, so this one is checked to pass.
+const NAME_DOMAIN: &str = "relay.chat";
+/// Bucket that holds pictures and voice notes.
+pub(crate) const MEDIA_BUCKET: &str = "chat-media";
 
 /// Connection details for one call.
 #[derive(Clone, Debug)]
@@ -30,6 +41,14 @@ pub(crate) struct AuthTokens {
     pub user_id: Option<String>,
 }
 
+/// One outgoing message row.
+pub(crate) struct Outgoing<'a> {
+    pub body: &'a str,
+    pub media_kind: &'a str,
+    pub media_path: Option<&'a str>,
+    pub media_duration_ms: Option<i32>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Supabase {
     http: Client,
@@ -38,8 +57,8 @@ pub(crate) struct Supabase {
 impl Supabase {
     pub fn new() -> Result<Self, CoreError> {
         let http = Client::builder()
-            .user_agent("Relay/0.2")
-            .timeout(Duration::from_secs(20))
+            .user_agent("Relay/0.3")
+            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|error| CoreError::network(error.to_string()))?;
         Ok(Self { http })
@@ -47,31 +66,47 @@ impl Supabase {
 
     // MARK: - Auth
 
-    /// Makes one anonymous user for this device.
-    pub async fn sign_in_anonymous(
+    /// Signs in with the address made from the name and the saved password.
+    pub async fn sign_in_with_password(
         &self,
         project_url: &str,
         anon_key: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<AuthTokens, CoreError> {
+        let request = self
+            .http
+            .post(endpoint(project_url, "/auth/v1/token"))
+            .query(&[("grant_type", "password")])
+            .header("apikey", anon_key)
+            .json(&json!({ "email": email, "password": password }));
+
+        let value = self.execute_auth(request, "sign in").await?;
+        parse_session(value)
+    }
+
+    /// Makes one account for a name. The address is internal and never mailed
+    /// when the project has email confirmation off.
+    pub async fn sign_up_with_password(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        email: &str,
+        password: &str,
+        display_name: &str,
     ) -> Result<AuthTokens, CoreError> {
         let request = self
             .http
             .post(endpoint(project_url, "/auth/v1/signup"))
             .header("apikey", anon_key)
-            .json(&json!({ "data": {} }));
+            .json(&json!({
+                "email": email,
+                "password": password,
+                "data": { "display_name": display_name },
+            }));
 
-        let value = self.execute(request, "sign in").await?;
-        let parsed: AuthSession = serde_json::from_value(value)?;
-        let access_token = parsed.access_token.unwrap_or_default();
-        if access_token.is_empty() {
-            return Err(CoreError::server(
-                "Supabase did not return a token. Turn on anonymous sign-ins in Authentication, then try again.",
-            ));
-        }
-        Ok(AuthTokens {
-            access_token,
-            refresh_token: parsed.refresh_token.unwrap_or_default(),
-            user_id: parsed.user.map(|user| user.id),
-        })
+        let value = self.execute_auth(request, "make your account").await?;
+        parse_session(value)
     }
 
     /// Swaps the refresh token for a fresh access token.
@@ -88,17 +123,13 @@ impl Supabase {
             .header("apikey", anon_key)
             .json(&json!({ "refresh_token": refresh_token }));
 
-        let value = self.execute(request, "refresh the token").await?;
-        let parsed: AuthSession = serde_json::from_value(value)?;
-        let access_token = parsed.access_token.unwrap_or_default();
-        if access_token.is_empty() {
+        let value = self.execute_auth(request, "refresh the token").await?;
+        let mut tokens = parse_session(value)?;
+        if tokens.access_token.is_empty() {
             return Err(CoreError::NotAuthenticated);
         }
-        Ok(AuthTokens {
-            access_token,
-            refresh_token: parsed.refresh_token.unwrap_or_default(),
-            user_id: parsed.user.map(|user| user.id),
-        })
+        tokens.user_id = tokens.user_id.take();
+        Ok(tokens)
     }
 
     // MARK: - Rows
@@ -198,21 +229,25 @@ impl Supabase {
         Ok(rows.into_iter().map(MessageRow::into_message).collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         &self,
         conn: &Conn,
         room_id: &str,
         author_id: &str,
         author_name: &str,
-        body: &str,
         client_msg_id: &str,
+        draft: &Outgoing<'_>,
     ) -> Result<Message, CoreError> {
         let payload = json!({
             "room_id": room_id,
             "author_id": author_id,
             "author_name": author_name,
-            "body": body,
             "client_msg_id": client_msg_id,
+            "body": draft.body,
+            "media_kind": draft.media_kind,
+            "media_path": draft.media_path,
+            "media_duration_ms": draft.media_duration_ms,
         });
         let request = self
             .authorize(
@@ -260,6 +295,67 @@ impl Supabase {
             .collect())
     }
 
+    // MARK: - Files
+
+    /// Puts one file in the private bucket. `object_path` is the full path
+    /// inside the bucket: `<user_id>/<room_id>/<random>.<ext>`.
+    pub async fn upload_media(
+        &self,
+        conn: &Conn,
+        object_path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), CoreError> {
+        let request = self
+            .authorize(
+                self.http.post(endpoint(
+                    &conn.project_url,
+                    &format!("/storage/v1/object/{MEDIA_BUCKET}/{object_path}"),
+                )),
+                conn,
+            )
+            .header("Content-Type", content_type)
+            .header("x-upsert", "false")
+            .body(bytes);
+
+        self.execute(request, "upload the file").await?;
+        Ok(())
+    }
+
+    /// Makes a short-lived link for one stored file.
+    pub async fn sign_media(
+        &self,
+        conn: &Conn,
+        object_path: &str,
+        expires_in: u64,
+    ) -> Result<String, CoreError> {
+        let request = self
+            .authorize(
+                self.http.post(endpoint(
+                    &conn.project_url,
+                    &format!("/storage/v1/object/sign/{MEDIA_BUCKET}/{object_path}"),
+                )),
+                conn,
+            )
+            .json(&json!({ "expiresIn": expires_in }));
+
+        let value = self.execute(request, "open the file").await?;
+        let signed = value
+            .get("signedURL")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if signed.is_empty() {
+            return Err(CoreError::server(
+                "Supabase did not return a link to the file.",
+            ));
+        }
+        Ok(format!(
+            "{}/storage/v1{}",
+            conn.project_url.trim_end_matches('/'),
+            signed
+        ))
+    }
+
     // MARK: - Transport
 
     fn authorize(&self, builder: reqwest::RequestBuilder, conn: &Conn) -> reqwest::RequestBuilder {
@@ -299,10 +395,73 @@ impl Supabase {
             describe(&text, status.as_u16())
         )))
     }
+
+    /// Like [`Self::execute`], but keeps the Supabase error code so the caller
+    /// can tell a wrong password from a missing account.
+    async fn execute_auth(
+        &self,
+        request: reqwest::RequestBuilder,
+        action: &str,
+    ) -> Result<Value, CoreError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| CoreError::network(format!("Could not {action}: {error}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| CoreError::network(error.to_string()))?;
+
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(|error| {
+                CoreError::server(format!("Unexpected answer from Supabase: {error}"))
+            });
+        }
+        Err(auth_error(&text, status.as_u16()))
+    }
+}
+
+/// The internal address for a name. The same name always gives the same
+/// address, so the person can sign in again on any phone.
+pub(crate) fn email_for_name(name: &str) -> String {
+    let cleaned: String = name.trim().to_lowercase();
+    // FNV-1a, 64 bit: small, stable and needs no dependency.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in cleaned.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("u{hash:016x}@{NAME_DOMAIN}")
 }
 
 fn endpoint(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+fn parse_session(value: Value) -> Result<AuthTokens, CoreError> {
+    let parsed: AuthSession = serde_json::from_value(value)?;
+    Ok(AuthTokens {
+        access_token: parsed.access_token.unwrap_or_default(),
+        refresh_token: parsed.refresh_token.unwrap_or_default(),
+        user_id: parsed.user.map(|user| user.id),
+    })
+}
+
+fn auth_error(text: &str, status: u16) -> CoreError {
+    let code = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error_code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    CoreError::Auth {
+        code,
+        message: describe(text, status),
+    }
 }
 
 fn describe(text: &str, status: u16) -> String {
@@ -311,11 +470,23 @@ fn describe(text: &str, status: u16) -> String {
             Some("anonymous_provider_disabled") => {
                 return "Anonymous sign-ins are off in this Supabase project. Open Authentication, then Sign In / Providers, turn on Anonymous sign-ins, tap Save, and try again.".to_owned()
             }
+            Some("email_address_invalid") => {
+                return "Supabase rejected the internal address for that name. Use letters and numbers only.".to_owned()
+            }
+            Some("over_email_send_rate_limit") | Some("over_request_rate_limit") => {
+                return "Too many tries. Wait a minute, then try again.".to_owned()
+            }
+            Some("signup_disabled") => {
+                return "This Supabase project does not allow new accounts. Open Authentication, then Sign In / Providers, and turn sign-ups on.".to_owned()
+            }
+            Some("weak_password") => {
+                return "That password is too short. Use at least 6 characters.".to_owned()
+            }
             _ => {}
         }
         match value.get("code").and_then(Value::as_str) {
             Some("PGRST205") => {
-                return "The database tables are missing. Run supabase/migrations/20261220000000_init.sql in the Supabase SQL Editor, then try again.".to_owned()
+                return "The database tables are missing. Run the files in supabase/migrations in the Supabase SQL Editor, then try again.".to_owned()
             }
             _ => {}
         }
@@ -392,8 +563,15 @@ struct MessageRow {
     room_id: String,
     author_id: String,
     author_name: String,
+    #[serde(default)]
     body: String,
     created_at: String,
+    #[serde(default)]
+    media_kind: Option<String>,
+    #[serde(default)]
+    media_path: Option<String>,
+    #[serde(default)]
+    media_duration_ms: Option<i32>,
 }
 
 impl MessageRow {
@@ -407,6 +585,9 @@ impl MessageRow {
             body: self.body,
             created_at: self.created_at,
             send_state: SendState::Sent,
+            media_kind: self.media_kind.unwrap_or_else(|| "text".to_owned()),
+            media_path: self.media_path,
+            media_duration_ms: self.media_duration_ms,
         }
     }
 }

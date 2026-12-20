@@ -1,18 +1,21 @@
 import SwiftUI
 
-/// First screen. The app talks straight to Supabase, so it only needs the
-/// project URL and the anon public key, plus the name people will see.
+/// First screen. A person needs a name and a password only. The project URL
+/// and the publishable key are already filled in.
 struct ConnectView: View {
     @EnvironmentObject private var app: AppState
 
     @State private var projectURL = ""
     @State private var anonKey = ""
     @State private var displayName = ""
+    @State private var password = ""
+    @State private var showingAdvanced = false
 
     private var canSubmit: Bool {
         !projectURL.trimmingCharacters(in: .whitespaces).isEmpty
             && anonKey.trimmingCharacters(in: .whitespaces).count > 20
-            && !displayName.trimmingCharacters(in: .whitespaces).isEmpty
+            && displayName.trimmingCharacters(in: .whitespaces).count >= 2
+            && password.trimmingCharacters(in: .whitespaces).count >= 6
             && !app.isWorking
     }
 
@@ -36,26 +39,24 @@ struct ConnectView: View {
                             .autocorrectionDisabled()
                     }
 
-                    field(title: "Project URL") {
-                        TextField("https://abcd.supabase.co", text: $projectURL)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-
-                    field(title: "API key") {
-                        SecureField("Paste the publishable key", text: $anonKey)
+                    field(title: "Password") {
+                        SecureField("At least 6 characters", text: $password)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
                 }
+
+                Text("A new name makes a new account. On a new phone, type the same name and password to get your account and your rooms back.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
 
                 Button {
                     Task {
                         await app.connect(
                             projectURL: projectURL,
                             anonKey: anonKey,
-                            displayName: displayName
+                            displayName: displayName,
+                            password: password
                         )
                     }
                 } label: {
@@ -76,7 +77,29 @@ struct ConnectView: View {
                 .disabled(!canSubmit)
                 .buttonStyle(.plain)
 
-                Text("The URL and the API key are already filled in. Change them only for a different Supabase project.")
+                DisclosureGroup(isExpanded: $showingAdvanced) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        field(title: "Project URL") {
+                            TextField("https://abcd.supabase.co", text: $projectURL)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        field(title: "API key") {
+                            SecureField("Paste the publishable key", text: $anonKey)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+                    }
+                    .padding(.top, 10)
+                } label: {
+                    Text("Supabase project")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                }
+
+                Text("The project URL and the API key are already filled in. Change them only for a different Supabase project.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
             }

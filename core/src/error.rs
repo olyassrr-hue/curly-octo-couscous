@@ -10,6 +10,10 @@ pub enum CoreError {
     /// The access token expired. The core refreshes it and tries again.
     #[error("The Supabase token expired.")]
     Unauthorized,
+    /// An auth answer with the Supabase code kept, so a wrong password and a
+    /// missing account can be told apart.
+    #[error("{message}")]
+    Auth { code: String, message: String },
     #[error("Room not found: {0}")]
     RoomNotFound(String),
     #[error("Invalid input: {0}")]
@@ -37,5 +41,13 @@ impl CoreError {
 
     pub(crate) fn server(error: impl Display) -> Self {
         Self::Server(error.to_string())
+    }
+
+    /// The Supabase code of an auth answer, when there is one.
+    pub(crate) fn auth_code(&self) -> &str {
+        match self {
+            Self::Auth { code, .. } => code,
+            _ => "",
+        }
     }
 }

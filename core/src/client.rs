@@ -11,24 +11,28 @@ use crate::{
     error::CoreError,
     events::CoreEvent,
     model::{
-        BootstrapResponse, CreateRoomRequest, MemberSummary, Message, RoomSummary, RoomView,
-        SendState, SessionInfo, SyncPhase,
+        BootstrapResponse, CreateRoomRequest, MediaKind, MemberSummary, Message, RoomSummary,
+        RoomView, SendState, SessionInfo, SyncPhase,
     },
-    protocol::{Conn, Supabase},
-    MAX_MESSAGE_BYTES,
+    protocol::{email_for_name, AuthTokens, Conn, Outgoing, Supabase},
+    MAX_MEDIA_BYTES, MAX_MESSAGE_BYTES,
 };
 
 /// How many recent messages one room loads.
 const RECENT_MESSAGES: u32 = 80;
 const SESSION_FILE: &str = "session.json";
 
-/// What the app sends to `signIn`: the Supabase project plus the name to show.
+/// What the app sends to `signIn`: the Supabase project, the name and the
+/// password. There is no email: the app makes an internal address from the
+/// name, and Supabase keeps the password.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInRequest {
     pub project_url: String,
     pub anon_key: String,
     pub display_name: String,
+    #[serde(default)]
+    pub password: String,
 }
 
 /// The engine. Cheap to clone: all state lives behind an `Arc`.
@@ -154,8 +158,8 @@ impl Core {
         }
     }
 
-    /// Signs in with the anonymous user of this device, saves the name and
-    /// loads the room list.
+    /// Signs in with a name and a password, saves the name and loads the room
+    /// list. A name the project has not seen yet makes the account.
     pub async fn sign_in(&self, request: SignInRequest) -> Result<SessionInfo, CoreError> {
         let project_url = normalize_url(&request.project_url)?;
         let anon_key = check_key(&request.anon_key)?;
@@ -184,9 +188,7 @@ impl Core {
 
         if session.access_token.is_empty() || session.user_id.is_empty() {
             let tokens = self
-                .inner
-                .http
-                .sign_in_anonymous(&project_url, &anon_key)
+                .start_session(&project_url, &anon_key, &display_name, &request.password)
                 .await?;
             let Some(user_id) = tokens.user_id else {
                 return Err(CoreError::server("Supabase did not return a user id."));
@@ -249,6 +251,72 @@ impl Core {
         });
         let _ = self.refresh_rooms().await;
         Ok(info)
+    }
+
+    /// Signs in, or makes the account when the name is new.
+    ///
+    /// The name maps to one fixed internal address, so the same name and the
+    /// same password reach the same account on any phone.
+    async fn start_session(
+        &self,
+        project_url: &str,
+        anon_key: &str,
+        display_name: &str,
+        password: &str,
+    ) -> Result<AuthTokens, CoreError> {
+        if display_name.chars().count() < 2 {
+            return Err(CoreError::invalid("Use a name with at least 2 letters."));
+        }
+        if display_name.chars().count() > 32 {
+            return Err(CoreError::invalid("Use a name shorter than 32 letters."));
+        }
+        let password = password.trim();
+        if password.chars().count() < 6 {
+            return Err(CoreError::invalid(
+                "Use a password with at least 6 characters.",
+            ));
+        }
+        if password.chars().count() > 72 {
+            return Err(CoreError::invalid(
+                "Use a password shorter than 72 characters.",
+            ));
+        }
+
+        let email = email_for_name(display_name);
+        match self
+            .inner
+            .http
+            .sign_in_with_password(project_url, anon_key, &email, password)
+            .await
+        {
+            Ok(tokens) if !tokens.access_token.is_empty() => Ok(tokens),
+            Ok(_) => Err(needs_confirmation()),
+            Err(error) if error.auth_code() == "email_not_confirmed" => {
+                // The name was made while the project still mailed a
+                // confirmation link. Turning that off fixes it.
+                Err(needs_confirmation())
+            }
+            Err(error) if error.auth_code() == "invalid_credentials" => {
+                // Either the name is new or the password is wrong. Try to make
+                // the account; an existing name answers `user_already_exists`.
+                match self
+                    .inner
+                    .http
+                    .sign_up_with_password(project_url, anon_key, &email, password, display_name)
+                    .await
+                {
+                    Ok(tokens) if !tokens.access_token.is_empty() => Ok(tokens),
+                    Ok(_) => Err(needs_confirmation()),
+                    Err(second) if second.auth_code() == "user_already_exists" => {
+                        Err(CoreError::invalid(
+                            "That name is taken and the password is different. Use the password you picked before, or choose another name.",
+                        ))
+                    }
+                    Err(second) => Err(second),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn sign_out(&self) -> Result<(), CoreError> {
@@ -386,8 +454,8 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// Writes the local echo first, then posts the row. The saved row replaces
-    /// the echo in place by `client_msg_id`.
+    /// Sends words. Writes the local echo first, then posts the row. The saved
+    /// row replaces the echo in place by `client_msg_id`.
     pub async fn send_message(&self, room_id: &str, body: &str) -> Result<Message, CoreError> {
         let body = body.trim();
         if body.is_empty() {
@@ -396,7 +464,90 @@ impl Core {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(CoreError::invalid("That message is too long."));
         }
+        self.send_entry(room_id, body, MediaKind::Text, None, None)
+            .await
+    }
 
+    /// Uploads a picture or a voice note, then posts the message that points
+    /// at it. `file_path` is a local file the app wrote in a temporary folder.
+    pub async fn send_media(
+        &self,
+        room_id: &str,
+        kind: &str,
+        file_path: &str,
+        content_type: &str,
+        duration_ms: Option<i32>,
+    ) -> Result<Message, CoreError> {
+        let kind = match kind.trim().to_lowercase().as_str() {
+            "image" => MediaKind::Image,
+            "audio" => MediaKind::Audio,
+            other => return Err(CoreError::invalid(format!("Unknown file kind: {other}"))),
+        };
+        let content_type = allowed_content_type(content_type)?;
+
+        let path = std::path::Path::new(file_path);
+        let meta = std::fs::metadata(path)?;
+        if meta.is_dir() {
+            return Err(CoreError::invalid("That path is a folder, not a file."));
+        }
+        if meta.len() == 0 {
+            return Err(CoreError::invalid("The file is empty."));
+        }
+        if meta.len() > MAX_MEDIA_BYTES {
+            return Err(CoreError::invalid(
+                "That file is too big. Keep it under 25 MB.",
+            ));
+        }
+
+        let session = self.inner.session.lock().await.clone();
+        if session.access_token.is_empty() || session.user_id.is_empty() {
+            return Err(CoreError::NotAuthenticated);
+        }
+
+        let bytes = std::fs::read(path)?;
+        let object_path = format!(
+            "{}/{}/{}.{}",
+            session.user_id,
+            room_id,
+            uuid::Uuid::new_v4(),
+            extension_for(content_type)
+        );
+        let conn = Conn {
+            project_url: session.project_url.clone(),
+            anon_key: session.anon_key.clone(),
+            access_token: session.access_token.clone(),
+        };
+        self.upload_file(&conn, &object_path, bytes, content_type)
+            .await?;
+
+        self.send_entry(room_id, "", kind, Some(object_path), duration_ms)
+            .await
+    }
+
+    /// A short-lived link to one stored file, so the app can draw it or play
+    /// it. The bucket is private; this link is the only way in.
+    pub async fn media_url(&self, media_path: &str) -> Result<String, CoreError> {
+        if media_path.trim().is_empty() {
+            return Err(CoreError::invalid("That message has no file."));
+        }
+        let conn = self.conn().await?;
+        match self.inner.http.sign_media(&conn, media_path, 3600).await {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(&conn).await?;
+                self.inner.http.sign_media(&fresh, media_path, 3600).await
+            }
+            other => other,
+        }
+    }
+
+    async fn send_entry(
+        &self,
+        room_id: &str,
+        body: &str,
+        kind: MediaKind,
+        media_path: Option<String>,
+        duration_ms: Option<i32>,
+    ) -> Result<Message, CoreError> {
         let session = self.inner.session.lock().await.clone();
         if session.access_token.is_empty() || session.user_id.is_empty() {
             return Err(CoreError::NotAuthenticated);
@@ -412,12 +563,23 @@ impl Core {
             body: body.to_owned(),
             created_at: now_iso(),
             send_state: SendState::Sending,
+            media_kind: kind.as_str().to_owned(),
+            media_path: media_path.clone(),
+            media_duration_ms: duration_ms,
         };
         self.cache_message(local);
         self.emit_timeline(room_id);
 
         match self
-            .post_message(room_id, &session, body, &client_msg_id)
+            .post_message(
+                room_id,
+                &session,
+                body,
+                kind,
+                media_path.as_deref(),
+                duration_ms,
+                &client_msg_id,
+            )
             .await
         {
             Ok(saved) => {
@@ -464,8 +626,21 @@ impl Core {
         self.set_state(room_id, client_msg_id, SendState::Sending);
         self.emit_timeline(room_id);
 
+        let kind = match existing.media_kind.as_str() {
+            "image" => MediaKind::Image,
+            "audio" => MediaKind::Audio,
+            _ => MediaKind::Text,
+        };
         match self
-            .post_message(room_id, &session, &existing.body, client_msg_id)
+            .post_message(
+                room_id,
+                &session,
+                &existing.body,
+                kind,
+                existing.media_path.as_deref(),
+                existing.media_duration_ms,
+                client_msg_id,
+            )
             .await
         {
             Ok(saved) => {
@@ -556,11 +731,39 @@ impl Core {
         }
     }
 
+    async fn upload_file(
+        &self,
+        conn: &Conn,
+        object_path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), CoreError> {
+        match self
+            .inner
+            .http
+            .upload_media(conn, object_path, bytes.clone(), content_type)
+            .await
+        {
+            Err(CoreError::Unauthorized) => {
+                let fresh = self.recover(conn).await?;
+                self.inner
+                    .http
+                    .upload_media(&fresh, object_path, bytes, content_type)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn post_message(
         &self,
         room_id: &str,
         session: &StoredSession,
         body: &str,
+        kind: MediaKind,
+        media_path: Option<&str>,
+        duration_ms: Option<i32>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
         let conn = Conn {
@@ -569,26 +772,54 @@ impl Core {
             access_token: session.access_token.clone(),
         };
         match self
-            .post_with(&conn, room_id, session, body, client_msg_id)
+            .post_with(
+                &conn,
+                room_id,
+                session,
+                body,
+                kind,
+                media_path,
+                duration_ms,
+                client_msg_id,
+            )
             .await
         {
             Err(CoreError::Unauthorized) => {
                 let fresh = self.recover(&conn).await?;
-                self.post_with(&fresh, room_id, session, body, client_msg_id)
-                    .await
+                self.post_with(
+                    &fresh,
+                    room_id,
+                    session,
+                    body,
+                    kind,
+                    media_path,
+                    duration_ms,
+                    client_msg_id,
+                )
+                .await
             }
             other => other,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn post_with(
         &self,
         conn: &Conn,
         room_id: &str,
         session: &StoredSession,
         body: &str,
+        kind: MediaKind,
+        media_path: Option<&str>,
+        duration_ms: Option<i32>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
+        let draft = Outgoing {
+            body,
+            media_kind: kind.as_str(),
+            media_path,
+            media_duration_ms: duration_ms,
+        };
         self.inner
             .http
             .send_message(
@@ -596,8 +827,8 @@ impl Core {
                 room_id,
                 &session.user_id,
                 &session.display_name,
-                body,
                 client_msg_id,
+                &draft,
             )
             .await
     }
@@ -708,4 +939,38 @@ fn check_key(anon_key: &str) -> Result<String, CoreError> {
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The bucket accepts these file types only.
+fn allowed_content_type(value: &str) -> Result<&'static str, CoreError> {
+    let base = value.split(';').next().unwrap_or("").trim().to_lowercase();
+    match base.as_str() {
+        "image/jpeg" => Ok("image/jpeg"),
+        "image/png" => Ok("image/png"),
+        "image/heic" => Ok("image/heic"),
+        "image/webp" => Ok("image/webp"),
+        "audio/mp4" => Ok("audio/mp4"),
+        "audio/m4a" => Ok("audio/m4a"),
+        "audio/x-m4a" => Ok("audio/x-m4a"),
+        "audio/aac" => Ok("audio/aac"),
+        other => Err(CoreError::invalid(format!(
+            "The app cannot send {other} files."
+        ))),
+    }
+}
+
+fn extension_for(content_type: &str) -> &'static str {
+    match content_type {
+        "image/png" => "png",
+        "image/heic" => "heic",
+        "image/webp" => "webp",
+        "image/jpeg" => "jpg",
+        _ => "m4a",
+    }
+}
+
+fn needs_confirmation() -> CoreError {
+    CoreError::invalid(
+        "This Supabase project still asks people to confirm by email. Open Authentication, then Sign In / Providers, then Email, turn off Confirm email, tap Save, and try again.",
+    )
 }
