@@ -71,6 +71,96 @@ enum PhotoTools {
     }
 }
 
+/// Decodes image bytes into a small UIImage without a full-size bitmap.
+enum ThumbnailLoader {
+    static func image(from data: Data, maxPixel: CGFloat) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxPixel),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+/// Loads one picture from a short-lived link at a small size.
+///
+/// This replaces SwiftUI `AsyncImage`, which decodes the whole file on the
+/// cooperative thread pool. Here the download is a plain async URLSession call
+/// and the decode runs detached through ImageIO, so a big photo stays small in
+/// memory. A failure shows a short label; it never ends the task.
+struct RemoteImage: View {
+    let url: URL?
+    let maxPixel: CGFloat
+
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else if failed {
+                Label("Picture did not load", systemImage: "photo")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+            } else {
+                ProgressView().tint(Theme.muted)
+            }
+        }
+        .task(id: url) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        image = nil
+        failed = false
+        guard let url else { return }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            try Task.checkCancellation()
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                failed = true
+                return
+            }
+            guard !data.isEmpty else {
+                failed = true
+                return
+            }
+            let limit = max(64, maxPixel)
+            let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
+                autoreleasepool {
+                    ThumbnailLoader.image(from: data, maxPixel: limit)
+                }
+            }.value
+            try Task.checkCancellation()
+            guard let decoded else {
+                failed = true
+                return
+            }
+            image = decoded
+        } catch is CancellationError {
+            // The row went away. Nothing to show.
+        } catch {
+            failed = true
+        }
+    }
+}
+
 /// Camera sheet. iOS has no SwiftUI camera, so this wraps the UIKit picker.
 struct CameraPicker: UIViewControllerRepresentable {
     let onPicked: (UIImage) -> Void

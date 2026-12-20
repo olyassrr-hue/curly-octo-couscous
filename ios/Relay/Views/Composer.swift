@@ -205,20 +205,31 @@ struct Composer: View {
     /// Reads the selected item, shrinks it, then hands JPEG data to the room.
     /// Every step can fail, so each one is guarded and any failure shows an
     /// alert in place of a crash.
+    @MainActor
     private func load(_ item: PhotosPickerItem) async {
         defer { pickerItem = nil }
         do {
             guard let raw = try await item.loadTransferable(type: Data.self) else {
                 throw PhotoError.unreadable
             }
-            let data = try PhotoTools.downsampledJPEG(raw)
+            try Task.checkCancellation()
+            // Shrink off the main actor so a big photo never blocks the screen.
+            let data = try await Task.detached(priority: .userInitiated) {
+                try autoreleasepool {
+                    try PhotoTools.downsampledJPEG(raw)
+                }
+            }.value
+            try Task.checkCancellation()
             guard !data.isEmpty else { throw PhotoError.emptyImage }
             onSendPhoto(data)
+        } catch is CancellationError {
+            // The view went away. Nothing more to do.
         } catch {
             photoError = Self.text(for: error)
         }
     }
 
+    @MainActor
     private func send(image: UIImage) {
         do {
             let data = try PhotoTools.jpegData(from: image)

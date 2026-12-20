@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// One line in the stream: words, a picture, a voice note, or a picture with a
 /// caption.
@@ -72,15 +73,9 @@ struct MessageRow: View {
         .fullScreenCover(isPresented: $showingPicture) {
             ZStack {
                 Color.black.ignoresSafeArea()
-                AsyncImage(url: fileURL) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFit()
-                    } else {
-                        ProgressView().tint(.white)
-                    }
-                }
-                .ignoresSafeArea()
-                .onTapGesture { showingPicture = false }
+                RemoteImage(url: fileURL, maxPixel: 2000)
+                    .ignoresSafeArea()
+                    .onTapGesture { showingPicture = false }
             }
         }
     }
@@ -90,21 +85,7 @@ struct MessageRow: View {
     private var picture: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12).fill(Theme.composer)
-            if let fileURL {
-                AsyncImage(url: fileURL) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFit()
-                    } else if phase.error != nil {
-                        Label("Picture did not load", systemImage: "photo")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        ProgressView().tint(Theme.muted)
-                    }
-                }
-            } else {
-                ProgressView().tint(Theme.muted)
-            }
+            RemoteImage(url: fileURL, maxPixel: 440)
         }
         .frame(width: 220, height: 220)
         .clipShape(RoundedRectangle(cornerRadius: 12))
