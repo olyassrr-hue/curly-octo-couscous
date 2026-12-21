@@ -221,6 +221,12 @@ async fn two_clients_chat() {
         .await
         .unwrap();
     assert!(url.starts_with("data:image/png;base64,"));
+    let (raw, mime) = b
+        .get_media_bytes(&general, att_msg.event_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(raw, png, "raw bytes round trip");
+    assert_eq!(mime, "image/png");
     assert!(a
         .send_attachment(
             &general,

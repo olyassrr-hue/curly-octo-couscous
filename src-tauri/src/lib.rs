@@ -52,6 +52,7 @@ pub fn run() {
             commands::send_attachment,
             commands::mark_room_read,
             commands::get_media,
+            commands::get_media_bytes,
             commands::create_space,
             commands::create_room,
             commands::start_direct,

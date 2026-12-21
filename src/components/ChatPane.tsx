@@ -25,6 +25,7 @@ import {
   MenuIcon,
   UsersIcon,
 } from "./Icons";
+import MessageBoundary from "./MessageBoundary";
 import MessageItem from "./MessageItem";
 
 interface ChatPaneProps {
@@ -361,14 +362,16 @@ export default function ChatPane({
                           <span>{formatDayLabel(message.timestampMs)}</span>
                         </div>
                       ) : null}
-                      <MessageItem
-                        message={message}
-                        grouped={grouped}
-                        roomId={room.id}
-                        onReply={onReply}
-                        onEdit={onEdit}
-                        onError={onError}
-                      />
+                      <MessageBoundary>
+                        <MessageItem
+                          message={message}
+                          grouped={grouped}
+                          roomId={room.id}
+                          onReply={onReply}
+                          onEdit={onEdit}
+                          onError={onError}
+                        />
+                      </MessageBoundary>
                     </Fragment>
                   );
                 })}

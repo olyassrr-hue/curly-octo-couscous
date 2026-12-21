@@ -1,6 +1,6 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 
-import { errorText, fetchMedia } from "../api";
+import { errorText, fetchMedia, forgetMedia } from "../api";
 import type { Attachment, Message as ChatMessage } from "../types";
 import {
   avatarHue,
@@ -172,16 +172,62 @@ interface AttachmentViewProps {
   onError: (text: string) => void;
 }
 
-function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
+/** True once the element has come within a screenful of the visible area. */
+function useNearViewport<T extends Element>(): [React.RefObject<T | null>, boolean] {
+  const ref = useRef<T | null>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (near) return;
+    const element = ref.current;
+    if (!element) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setNear(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNear(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "400px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [near]);
+  return [ref, near];
+}
+
+/** Pictures bigger than this wait for a tap instead of loading by themselves. */
+const AUTO_LOAD_IMAGE_BYTES = 8 * 1024 * 1024;
+
+function AttachmentView(props: AttachmentViewProps) {
+  const [ref, near] = useNearViewport<HTMLDivElement>();
+  return (
+    <div ref={ref} className="attachment-slot">
+      <AttachmentBody {...props} near={near} />
+    </div>
+  );
+}
+
+function AttachmentBody({
+  roomId,
+  message,
+  onError,
+  near,
+}: AttachmentViewProps & { near: boolean }) {
   const attachment = message.attachment as Attachment;
   const eventId = message.eventId;
   const isImage = attachment.kind === "image";
   // Images and voice memos load by themselves; big video and audio wait for a tap.
+  // Nothing loads before it is near the screen, and huge pictures wait for a tap.
   const autoLoad =
-    isImage ||
-    (attachment.kind === "audio" &&
-      (attachment.filename.startsWith("voice-memo") ||
-        (attachment.size ?? Number.POSITIVE_INFINITY) <= 2 * 1024 * 1024));
+    near &&
+    ((isImage && (attachment.size ?? 0) <= AUTO_LOAD_IMAGE_BYTES) ||
+      (attachment.kind === "audio" &&
+        (attachment.filename.startsWith("voice-memo") ||
+          (attachment.size ?? Number.POSITIVE_INFINITY) <= 2 * 1024 * 1024)));
 
   const [url, setUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -200,7 +246,7 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
       return;
     }
     setLoading(true);
-    fetchMedia(roomId, eventId)
+    fetchMedia(roomId, eventId, attachment.mime)
       .then((dataUrl) => {
         if (!cancelled) setUrl(dataUrl);
       })
@@ -215,6 +261,14 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
     };
   }, [roomId, eventId, autoLoad]);
 
+  /** The picture arrived but could not be drawn: drop it and offer a retry. */
+  function pictureFailed() {
+    if (eventId) forgetMedia(roomId, eventId);
+    setUrl(null);
+    setLightboxOpen(false);
+    setError("Picture did not load.");
+  }
+
   async function load(): Promise<string | null> {
     if (!eventId) {
       setError("The attachment is still sending.");
@@ -223,7 +277,7 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
     setLoading(true);
     setError(null);
     try {
-      const dataUrl = await fetchMedia(roomId, eventId);
+      const dataUrl = await fetchMedia(roomId, eventId, attachment.mime);
       setUrl(dataUrl);
       return dataUrl;
     } catch (loadError) {
@@ -261,7 +315,13 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
             onClick={() => setLightboxOpen(true)}
             aria-label={`Open image ${attachment.filename}`}
           >
-            <img src={url} alt={attachment.filename} loading="lazy" />
+            <img
+              src={url}
+              alt={attachment.filename}
+              loading="lazy"
+              decoding="async"
+              onError={pictureFailed}
+            />
           </button>
           <div className="attachment-caption">
             <ImageIcon size={14} />
@@ -292,7 +352,9 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
               <img
                 src={url}
                 alt={attachment.filename}
+                decoding="async"
                 onClick={(event) => event.stopPropagation()}
+                onError={pictureFailed}
               />
             </div>
           ) : null}
@@ -303,10 +365,10 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
       <AttachmentCard
         icon={<ImageIcon size={22} />}
         filename={attachment.filename}
-        meta={error ? `${meta} · ${error}` : loading ? "Loading preview…" : meta}
-        actionLabel={loading ? "Loading…" : "Download"}
+        meta={error ? `${meta} · ${error}` : loading ? "Loading picture…" : meta}
+        actionLabel={loading ? "Loading…" : error ? "Try again" : "Show picture"}
         disabled={loading || !eventId}
-        onAction={() => void handleDownload()}
+        onAction={() => void load()}
         isError={Boolean(error)}
       />
     );

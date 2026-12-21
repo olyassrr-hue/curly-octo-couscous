@@ -8,14 +8,57 @@ import type {
   SessionInfo,
 } from "./types";
 
-// One module-level cache for decrypted media data URLs. Keyed by room + event,
-// because an edit does not change the event id of an attachment.
+// Downloaded media lives in a small cache of Blob URLs (not giant base64
+// strings). Keyed by room + event; an edit does not change an attachment's id.
+// The cache is capped, and the oldest entries are released first, so a long
+// room can never grow memory without limit.
+const MEDIA_CACHE_LIMIT = 40;
+const MAX_PARALLEL_MEDIA = 3;
 const mediaCache = new Map<string, string>();
 const mediaInFlight = new Map<string, Promise<string>>();
 
+function mediaKey(roomId: string, eventId: string): string {
+  return `${roomId}\u0000${eventId}`;
+}
+
+function releaseMedia(url: string): void {
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    /* nothing to release */
+  }
+}
+
 export function clearMediaCache(): void {
+  mediaCache.forEach(releaseMedia);
   mediaCache.clear();
   mediaInFlight.clear();
+}
+
+/** Forget one downloaded file, for example after the browser could not show it. */
+export function forgetMedia(roomId: string, eventId: string): void {
+  const key = mediaKey(roomId, eventId);
+  const url = mediaCache.get(key);
+  if (url) releaseMedia(url);
+  mediaCache.delete(key);
+  mediaInFlight.delete(key);
+}
+
+// Only a few downloads at once, so opening a room full of photos stays calm.
+let activeMedia = 0;
+const waitingMedia: Array<() => void> = [];
+
+async function withMediaSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeMedia >= MAX_PARALLEL_MEDIA) {
+    await new Promise<void>((resolve) => waitingMedia.push(resolve));
+  }
+  activeMedia += 1;
+  try {
+    return await task();
+  } finally {
+    activeMedia -= 1;
+    waitingMedia.shift()?.();
+  }
 }
 
 export const api = {
@@ -74,16 +117,44 @@ export const api = {
     invoke<void>("invite_user", { roomId, userId }),
 };
 
-export async function fetchMedia(roomId: string, eventId: string): Promise<string> {
-  const key = `${roomId}\u0000${eventId}`;
+/**
+ * Downloads an attachment and returns a `blob:` URL for it. The bytes travel
+ * as raw binary, never as a base64 string.
+ */
+export async function fetchMedia(
+  roomId: string,
+  eventId: string,
+  mime?: string | null,
+): Promise<string> {
+  const key = mediaKey(roomId, eventId);
   const cached = mediaCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // Mark it as recently used.
+    mediaCache.delete(key);
+    mediaCache.set(key, cached);
+    return cached;
+  }
   const inFlight = mediaInFlight.get(key);
   if (inFlight) return inFlight;
 
-  const request = invoke<string>("get_media", { roomId, eventId })
+  const request = withMediaSlot(async () => {
+    const bytes = await invoke<ArrayBuffer>("get_media_bytes", { roomId, eventId });
+    if (!(bytes instanceof ArrayBuffer) || bytes.byteLength === 0) {
+      throw new Error("The file was empty.");
+    }
+    return URL.createObjectURL(
+      new Blob([bytes], { type: mime || "application/octet-stream" }),
+    );
+  })
     .then((url) => {
       mediaCache.set(key, url);
+      while (mediaCache.size > MEDIA_CACHE_LIMIT) {
+        const oldest = mediaCache.keys().next().value;
+        if (oldest === undefined) break;
+        const oldUrl = mediaCache.get(oldest);
+        if (oldUrl) releaseMedia(oldUrl);
+        mediaCache.delete(oldest);
+      }
       return url;
     })
     .finally(() => {

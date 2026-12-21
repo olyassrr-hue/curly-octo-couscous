@@ -234,3 +234,19 @@ pub async fn invite_user(
         .await
         .map_err(describe)
 }
+
+/// Raw attachment bytes. They cross to the webview as binary (an
+/// `ArrayBuffer`), not as a giant base64 string.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_media_bytes(
+    state: State<'_, AppState>,
+    room_id: String,
+    event_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let (bytes, _mime) = state
+        .core
+        .get_media_bytes(&room_id, &event_id)
+        .await
+        .map_err(describe)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}

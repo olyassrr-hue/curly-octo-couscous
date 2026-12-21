@@ -3608,3 +3608,16 @@ a:hover {
 .check-row input {
   margin-top: 3px;
 }
+
+.message-broken {
+  margin: 4px 16px;
+  padding: 8px 12px;
+  color: var(--text-3);
+  font-size: 13px;
+  background: var(--bg-3);
+  border-radius: var(--radius-m);
+}
+.attachment-slot {
+  min-height: 1px;
+  max-width: 100%;
+}

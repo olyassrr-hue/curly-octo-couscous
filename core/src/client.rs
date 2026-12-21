@@ -951,8 +951,12 @@ impl RelayCore {
             .await
     }
 
-    /// Download an attachment and return it as a `data:` URL for the webview.
-    pub async fn get_media(&self, room_id: &str, event_id: &str) -> Result<String, CoreError> {
+    /// Download an attachment and return its bytes with the MIME type.
+    pub async fn get_media_bytes(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<(Vec<u8>, String), CoreError> {
         let (att_id, mime) = {
             let guard = self.inner.active.lock().await;
             let active = guard.as_ref().ok_or(CoreError::NotAuthenticated)?;
@@ -991,11 +995,22 @@ impl RelayCore {
             .bytes()
             .await
             .map_err(|e| CoreError::Network(e.without_url().to_string()))?;
+        if bytes.is_empty() {
+            return Err(CoreError::Server(
+                "The file on the server is empty.".to_owned(),
+            ));
+        }
         if bytes.len() > MAX_MEDIA_FETCH_BYTES {
             return Err(CoreError::InvalidInput(
                 "That file is too large to preview.".to_owned(),
             ));
         }
+        Ok((bytes.to_vec(), content_type))
+    }
+
+    /// Download an attachment and return it as a `data:` URL.
+    pub async fn get_media(&self, room_id: &str, event_id: &str) -> Result<String, CoreError> {
+        let (bytes, content_type) = self.get_media_bytes(room_id, event_id).await?;
         Ok(format!(
             "data:{content_type};base64,{}",
             STANDARD.encode(&bytes)

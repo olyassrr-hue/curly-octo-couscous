@@ -11,6 +11,7 @@ import {
 import { errorText } from "../api";
 import type { Message as ChatMessage } from "../types";
 import { MAX_UPLOAD_BYTES } from "../utils";
+import { prepareImage } from "../imageTools";
 import {
   CloseIcon,
   EditIcon,
@@ -201,7 +202,10 @@ export default function Composer({
     }
   }
 
-  async function sendFile(file: File): Promise<void> {
+  async function sendFile(original: File): Promise<void> {
+    setUploading(true);
+    const file = await prepareImage(original);
+    setUploading(false);
     if (file.size === 0) {
       onError("The selected file is empty.");
       return;
