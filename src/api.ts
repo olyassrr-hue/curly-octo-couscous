@@ -2,7 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type {
   BootstrapResponse,
+  RoomSummary,
   RoomView,
+  ServerSummary,
   SessionInfo,
 } from "./types";
 
@@ -18,8 +20,24 @@ export function clearMediaCache(): void {
 
 export const api = {
   bootstrap: () => invoke<BootstrapResponse>("bootstrap"),
-  login: (homeserver: string, username: string, password: string) =>
-    invoke<SessionInfo>("login", { homeserver, username, password }),
+  serverSummary: (server: string) =>
+    invoke<ServerSummary>("server_summary", { server }),
+  login: (server: string, username: string, password: string) =>
+    invoke<SessionInfo>("login", { server, username, password }),
+  signUp: (
+    server: string,
+    username: string,
+    password: string,
+    displayName: string | null,
+    inviteCode: string | null,
+  ) =>
+    invoke<SessionInfo>("sign_up", {
+      server,
+      username,
+      password,
+      displayName,
+      inviteCode,
+    }),
   logout: () => invoke<void>("logout"),
   openRoom: (roomId: string) => invoke<RoomView>("open_room", { roomId }),
   loadOlder: (roomId: string) => invoke<boolean>("load_older", { roomId }),
@@ -38,6 +56,22 @@ export const api = {
     invoke<void>("send_attachment", { roomId, filename, mime, dataBase64 }),
   markRoomRead: (roomId: string) =>
     invoke<void>("mark_room_read", { roomId }),
+  deleteMessage: (roomId: string, eventId: string) =>
+    invoke<void>("delete_message", { roomId, eventId }),
+  createSpace: (name: string, isPublic: boolean) =>
+    invoke<string>("create_space", { name, public: isPublic }),
+  createRoom: (
+    name: string,
+    topic: string | null,
+    spaceId: string | null,
+    isPublic: boolean,
+  ) => invoke<string>("create_room", { name, topic, spaceId, public: isPublic }),
+  startDirect: (userId: string) => invoke<string>("start_direct", { userId }),
+  discover: () => invoke<RoomSummary[]>("discover"),
+  joinRoom: (roomId: string) => invoke<void>("join_room", { roomId }),
+  leaveRoom: (roomId: string) => invoke<void>("leave_room", { roomId }),
+  inviteUser: (roomId: string, userId: string) =>
+    invoke<void>("invite_user", { roomId, userId }),
 };
 
 export async function fetchMedia(roomId: string, eventId: string): Promise<string> {

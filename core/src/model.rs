@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct SessionInfo {
     pub user_id: String,
     pub display_name: Option<String>,
-    pub homeserver: String,
+    /// Base URL of the Relay server, e.g. `https://chat.example.com`.
+    pub server: String,
     pub device_id: String,
 }
 
@@ -18,7 +19,7 @@ pub struct BootstrapResponse {
     pub session: Option<SessionInfo>,
 }
 
-/// A joined room or Matrix space. Spaces have `is_space = true`.
+/// A joined room or space. Spaces have `is_space = true`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
@@ -34,7 +35,7 @@ pub struct RoomSummary {
     pub members: u64,
     pub last_message: Option<String>,
     pub last_activity_ts: Option<u64>,
-    /// Matrix spaces that list this room as a child.
+    /// Spaces that contain this room.
     pub parent_space_ids: Vec<String>,
 }
 
@@ -90,9 +91,9 @@ pub enum SendState {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
-    /// Stable item id: the event id, or `local:<txn>` until the server echoes.
+    /// Stable item id: the server message id, or `local:<txn>` until the server confirms.
     pub id: String,
-    /// Server event id, once known. Required for reply, edit and media fetch.
+    /// Server message id, once known. Required for reply, edit and media fetch.
     pub event_id: Option<String>,
     pub sender_id: String,
     pub sender_name: String,

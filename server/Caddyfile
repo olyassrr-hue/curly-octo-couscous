@@ -1,0 +1,4 @@
+{$RELAY_DOMAIN} {
+	# Caddy streams the live-events connection without extra settings.
+	reverse_proxy relay:8080
+}

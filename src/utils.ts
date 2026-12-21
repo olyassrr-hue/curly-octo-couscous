@@ -1,6 +1,6 @@
 import type { RoomSummary, SessionInfo } from "./types";
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 export function localpart(userId: string): string {
   const match = /^@([^:]+):/.exec(userId);

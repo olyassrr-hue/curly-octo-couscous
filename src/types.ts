@@ -3,8 +3,15 @@
 export interface SessionInfo {
   userId: string;
   displayName: string | null;
-  homeserver: string;
+  server: string;
   deviceId: string;
+}
+
+export interface ServerSummary {
+  server: string;
+  name: string;
+  /** "open" | "invite" | "closed" */
+  registration: string;
 }
 
 export interface BootstrapResponse {

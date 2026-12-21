@@ -5,6 +5,7 @@ import { api, clearMediaCache, errorText, fileToBase64 } from "./api";
 import ChatPane from "./components/ChatPane";
 import { ChatIcon, CloseIcon } from "./components/Icons";
 import LoginScreen from "./components/LoginScreen";
+import NewChatDialog from "./components/NewChatDialog";
 import MemberSidebar from "./components/MemberSidebar";
 import MobileTabBar from "./components/MobileTabBar";
 import RoomList from "./components/RoomList";
@@ -52,6 +53,7 @@ export default function App() {
   const [membersOpen, setMembersOpen] = useState(true);
   const [drawer, setDrawer] = useState<MobileDrawer>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [newOpen, setNewOpen] = useState(false);
 
   const noticeId = useRef(0);
   const typingTimer = useRef<number | null>(null);
@@ -286,8 +288,31 @@ export default function App() {
   }, [activeRoomId, stopTyping]);
 
   const handleLogin = useCallback(
-    async (homeserver: string, username: string, password: string) => {
-      const info = await api.login(homeserver, username, password);
+    async (server: string, username: string, password: string) => {
+      const info = await api.login(server, username, password);
+      setSession(info);
+      setSelectedSpaceId(null);
+      setActiveRoomId(null);
+      setSync({ phase: "connecting", detail: null });
+    },
+    [],
+  );
+
+  const handleSignUp = useCallback(
+    async (
+      server: string,
+      username: string,
+      password: string,
+      displayName: string,
+      inviteCode: string,
+    ) => {
+      const info = await api.signUp(
+        server,
+        username,
+        password,
+        displayName || null,
+        inviteCode || null,
+      );
       setSession(info);
       setSelectedSpaceId(null);
       setActiveRoomId(null);
@@ -430,7 +455,7 @@ export default function App() {
   if (!session) {
     return (
       <>
-        <LoginScreen onLogin={handleLogin} />
+        <LoginScreen onLogin={handleLogin} onSignUp={handleSignUp} />
         {notice ? (
           <div className={`toast toast-${notice.tone}`} role="alert">
             <span className="toast-text">{notice.text}</span>
@@ -468,6 +493,7 @@ export default function App() {
           onCloseDrawer={() => setDrawer(null)}
           sessionName={sessionLabel(session)}
           sessionUserId={session.userId}
+          onNew={() => setNewOpen(true)}
         />
 
         <RoomList
@@ -478,6 +504,7 @@ export default function App() {
           drawerOpen={drawer === "rooms"}
           onCloseDrawer={() => setDrawer(null)}
           session={session}
+          onNew={() => setNewOpen(true)}
         />
 
         <ChatPane
@@ -529,6 +556,19 @@ export default function App() {
 
         <MobileTabBar active={mobileTab} unread={totalUnread} onSelect={handleMobileTab} />
       </div>
+
+      {newOpen ? (
+        <NewChatDialog
+          spaces={spaces}
+          currentSpaceId={selectedSpaceId}
+          onClose={() => setNewOpen(false)}
+          onDone={(roomId, spaceId) => {
+            setNewOpen(false);
+            if (spaceId) setSelectedSpaceId(spaceId);
+            if (roomId) handleSelectRoom(roomId);
+          }}
+        />
+      ) : null}
 
       {notice ? (
         <div className={`toast toast-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>

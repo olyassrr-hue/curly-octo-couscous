@@ -1,0 +1,42 @@
+# Relay server with automatic HTTPS (Caddy gets a Let's Encrypt certificate).
+#
+#   1. Point a DNS name at this machine and open ports 80 and 443.
+#   2. cp .env.example .env   and edit it.
+#   3. docker compose up -d
+#   4. docker compose logs relay      (shows the invite code on first start)
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    environment:
+      RELAY_SERVER_NAME: ${RELAY_SERVER_NAME:-Relay}
+      RELAY_REGISTRATION: ${RELAY_REGISTRATION:-invite}
+      RELAY_INVITE_CODE: ${RELAY_INVITE_CODE:-}
+      RELAY_MAX_UPLOAD_MB: ${RELAY_MAX_UPLOAD_MB:-25}
+      RELAY_DEFAULT_SPACE: ${RELAY_DEFAULT_SPACE:-Home}
+    volumes:
+      - relay-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - relay
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

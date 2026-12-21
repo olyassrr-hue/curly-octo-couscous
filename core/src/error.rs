@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-/// Errors returned by the Matrix core. Hosts turn these into their own error type.
+/// Errors returned by the client core. Hosts turn these into their own error type.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("You are not signed in.")]
@@ -9,12 +9,13 @@ pub enum CoreError {
     AlreadyAuthenticated,
     #[error("Room not found: {0}")]
     RoomNotFound(String),
-    #[error("Invalid input: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
-    #[error("Matrix error: {0}")]
-    Matrix(#[from] matrix_sdk::Error),
-    #[error("Could not start the Matrix client: {0}")]
-    ClientBuild(#[from] matrix_sdk::ClientBuildError),
+    #[error("Could not reach the server. Check the address and your connection. ({0})")]
+    Network(String),
+    /// A message the server sent back, already written for people.
+    #[error("{0}")]
+    Server(String),
     #[error("Storage error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Data error: {0}")]

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Relay uses the microphone to record voice memos you choose to send.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Relay uses the camera when you take a photo or video to send.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Relay lets you pick photos and videos from your library to send.</string>
+</dict>
+</plist>

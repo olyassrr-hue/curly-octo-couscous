@@ -14,6 +14,8 @@ import { MAX_UPLOAD_BYTES } from "../utils";
 import {
   CloseIcon,
   EditIcon,
+  ImageIcon,
+  MicIcon,
   PaperclipIcon,
   ReplyIcon,
   SendIcon,
@@ -66,9 +68,15 @@ export default function Composer({
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const mediaRef = useRef<HTMLInputElement>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedRef = useRef<Blob[]>([]);
+  const cancelledRef = useRef(false);
   const emojiPanelRef = useRef<HTMLDivElement>(null);
   const previousEditingId = useRef<string | null>(null);
 
@@ -193,16 +201,13 @@ export default function Composer({
     }
   }
 
-  async function handleFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
+  async function sendFile(file: File): Promise<void> {
     if (file.size === 0) {
       onError("The selected file is empty.");
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      onError("The file is too large. Relay uploads files up to 10 MB.");
+      onError("The file is too large. Relay uploads files up to 25 MB.");
       return;
     }
     setEmojiOpen(false);
@@ -214,6 +219,123 @@ export default function Composer({
     } finally {
       setUploading(false);
     }
+  }
+
+  async function handleFile(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    // Photos and videos can be picked several at a time; send them in order.
+    for (const file of files) {
+      await sendFile(file);
+    }
+  }
+
+  // ---- voice memos -------------------------------------------------------
+
+  const MAX_RECORDING_SECONDS = 300;
+
+  function stopStream(recorder: MediaRecorder | null) {
+    recorder?.stream.getTracks().forEach((track) => track.stop());
+  }
+
+  // Count the seconds while recording, and stop at the limit.
+  useEffect(() => {
+    if (!recording) return;
+    setElapsed(0);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      const seconds = Math.floor((Date.now() - startedAt) / 1000);
+      setElapsed(seconds);
+      if (seconds >= MAX_RECORDING_SECONDS) {
+        recorderRef.current?.stop();
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [recording]);
+
+  // Never leave the microphone open if the composer goes away.
+  useEffect(() => {
+    return () => {
+      cancelledRef.current = true;
+      const recorder = recorderRef.current;
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+      stopStream(recorder);
+    };
+  }, []);
+
+  async function startRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      onError("Voice memos are not supported on this device.");
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      onError("Microphone access was blocked or no microphone was found.");
+      return;
+    }
+    const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    const mimeType = preferred.find((type) => MediaRecorder.isTypeSupported(type));
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    } catch {
+      stream.getTracks().forEach((track) => track.stop());
+      onError("Voice memos are not supported on this device.");
+      return;
+    }
+    recordedRef.current = [];
+    cancelledRef.current = false;
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) recordedRef.current.push(event.data);
+    };
+    recorder.onstop = () => {
+      stopStream(recorder);
+      recorderRef.current = null;
+      setRecording(false);
+      if (cancelledRef.current) return;
+      // Parameters like ";codecs=opus" would make the server treat it as a plain file.
+      const type = (recorder.mimeType || mimeType || "audio/webm").split(";")[0];
+      const blob = new Blob(recordedRef.current, { type });
+      recordedRef.current = [];
+      if (blob.size === 0) {
+        onError("Nothing was recorded.");
+        return;
+      }
+      const extension = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      void sendFile(new File([blob], `voice-memo-${stamp}.${extension}`, { type }));
+    };
+    recorder.onerror = () => {
+      cancelledRef.current = true;
+      onError("The recording failed. Try again.");
+      if (recorder.state !== "inactive") recorder.stop();
+    };
+    recorderRef.current = recorder;
+    recorder.start();
+    setEmojiOpen(false);
+    setRecording(true);
+  }
+
+  function finishRecording() {
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+  }
+
+  function cancelRecording() {
+    cancelledRef.current = true;
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    else {
+      stopStream(recorder);
+      setRecording(false);
+    }
+  }
+
+  function formatElapsed(seconds: number): string {
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
   }
 
   return (
@@ -296,6 +418,20 @@ export default function Composer({
           </div>
         ) : null}
 
+        {recording ? (
+          <div className="recording-bar" role="status" aria-live="polite">
+            <span className="rec-dot" aria-hidden="true" />
+            <span className="rec-time">{formatElapsed(elapsed)}</span>
+            <span className="rec-label">Recording voice memo…</span>
+            <button type="button" className="btn btn-secondary btn-small" onClick={cancelRecording}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary btn-small" onClick={finishRecording}>
+              Send
+            </button>
+          </div>
+        ) : null}
+
         <div className="composer-row">
           <textarea
             ref={textareaRef}
@@ -318,7 +454,7 @@ export default function Composer({
                 className="icon-btn composer-btn"
                 onClick={() => fileRef.current?.click()}
                 disabled={!canAttach}
-                title={editing ? "Finish editing to attach a file" : "Attach a file (max 10 MB)"}
+                title={editing ? "Finish editing to attach a file" : "Attach a file (max 25 MB)"}
                 aria-label="Attach a file"
               >
                 <PaperclipIcon size={19} />
@@ -330,6 +466,35 @@ export default function Composer({
                 onChange={(event) => void handleFile(event)}
                 tabIndex={-1}
               />
+              <button
+                type="button"
+                className="icon-btn composer-btn"
+                onClick={() => mediaRef.current?.click()}
+                disabled={!canAttach || recording}
+                title={editing ? "Finish editing to attach a photo or video" : "Photo or video (max 25 MB)"}
+                aria-label="Attach a photo or video"
+              >
+                <ImageIcon size={19} />
+              </button>
+              <input
+                ref={mediaRef}
+                type="file"
+                accept="image/*,video/*"
+                multiple
+                className="visually-hidden"
+                onChange={(event) => void handleFile(event)}
+                tabIndex={-1}
+              />
+              <button
+                type="button"
+                className={`icon-btn composer-btn ${recording ? "active" : ""}`}
+                onClick={() => (recording ? cancelRecording() : void startRecording())}
+                disabled={recording ? false : !canAttach}
+                title={editing ? "Finish editing to record a voice memo" : recording ? "Cancel recording" : "Record a voice memo"}
+                aria-label={recording ? "Cancel voice memo" : "Record a voice memo"}
+              >
+                <MicIcon size={19} />
+              </button>
               <button
                 type="button"
                 className={`icon-btn composer-btn ${emojiOpen ? "active" : ""}`}

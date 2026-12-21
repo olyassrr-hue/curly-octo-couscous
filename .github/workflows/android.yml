@@ -1,0 +1,123 @@
+name: Android APK
+
+# Builds a signed, installable Relay APK (arm64, which covers practically every
+# phone made since 2017) and uploads it as an artifact. Runs on pushes to the
+# relay-android branch and when started by hand.
+#
+# Signing: if the repository secrets ANDROID_KEYSTORE_BASE64 and
+# ANDROID_KEYSTORE_PASSWORD exist, that keystore is used, so every build is
+# signed with the same key and installs over the previous one as an update.
+# Without them a throw-away key is generated; the APK installs fine, but you
+# must uninstall the old copy before installing a build signed with a new key.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [relay-android]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: android
+
+      - name: Point Tauri at the preinstalled Android SDK and NDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          echo "Using SDK at $ANDROID_HOME and NDK at $ANDROID_NDK_HOME"
+
+      - run: npm ci
+
+      - name: Generate the Android project
+        run: npm run tauri -- android init --ci
+
+      - name: Launcher icons
+        run: npm run tauri -- icon src-tauri/icons/icon.png
+        continue-on-error: true
+
+      - name: Allow the microphone (voice memos)
+        run: |
+          python3 - <<'PY'
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          lines = [
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              '<uses-feature android:name="android.hardware.microphone" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+          ]
+          add = "".join("    " + l + "\n" for l in lines if l.split('"')[1] not in s)
+          assert "<application" in s, "unexpected manifest layout"
+          s = s.replace("<application", add + "    <application", 1)
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+          grep -n "RECORD_AUDIO" src-tauri/gen/android/app/src/main/AndroidManifest.xml
+
+      - name: Build the release APK
+        run: npm run tauri -- android build --apk --target aarch64 --ci
+
+      - name: Sign the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          UNSIGNED="$(find src-tauri/gen/android -name '*.apk' -path '*release*' | head -1)"
+          echo "Unsigned APK: $UNSIGNED"
+          test -f "$UNSIGNED"
+
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/relay.jks"
+            ALIAS="$(keytool -list -keystore "$RUNNER_TEMP/relay.jks" -storepass "$KEYSTORE_PASSWORD" | awk -F, '/PrivateKeyEntry/{print $1; exit}')"
+            PASS="$KEYSTORE_PASSWORD"
+            echo "Signing with the keystore from repository secrets."
+          else
+            PASS="relay-throwaway-key"
+            ALIAS="relay"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/relay.jks" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" -dname "CN=Relay"
+            echo "No keystore secrets: signed with a throw-away key."
+          fi
+
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/relay.jks" --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$PASS" --out Relay-android-arm64.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose Relay-android-arm64.apk
+          ls -l Relay-android-arm64.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Relay-android
+          path: Relay-android-arm64.apk
+          if-no-files-found: error
+          retention-days: 30

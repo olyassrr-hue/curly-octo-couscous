@@ -1,7 +1,7 @@
 import type { RoomSummary } from "../types";
 import { initials } from "../utils";
 import Avatar from "./Avatar";
-import { CloseIcon, HomeIcon, PlanetIcon } from "./Icons";
+import { CloseIcon, HomeIcon, PlanetIcon, PlusIcon } from "./Icons";
 
 interface SpaceRailProps {
   rooms: RoomSummary[];
@@ -12,6 +12,7 @@ interface SpaceRailProps {
   onCloseDrawer: () => void;
   sessionName: string;
   sessionUserId: string;
+  onNew: () => void;
 }
 
 function spaceUnread(space: RoomSummary, allRooms: RoomSummary[]): number {
@@ -33,6 +34,7 @@ export default function SpaceRail({
   onCloseDrawer,
   sessionName,
   sessionUserId,
+  onNew,
 }: SpaceRailProps) {
   const joined = rooms.filter((room) => !room.isSpace);
   const homeUnread = joined
@@ -91,8 +93,18 @@ export default function SpaceRail({
           );
         })}
 
+        <button
+          type="button"
+          className="rail-btn rail-add"
+          onClick={onNew}
+          aria-label="Create or join a space"
+          title="Create or join a space"
+        >
+          <PlusIcon size={20} />
+        </button>
+
         {spaces.length === 0 ? (
-          <div className="rail-empty" title="Matrix spaces will appear here">
+          <div className="rail-empty" title="Spaces will appear here">
             <PlanetIcon size={20} />
           </div>
         ) : null}

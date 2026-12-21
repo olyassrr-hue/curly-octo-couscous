@@ -1,0 +1,27 @@
+# Install:
+#   sudo useradd --system --home /var/lib/relay --create-home relay
+#   sudo install -m 755 relay-server /usr/local/bin/relay-server
+#   sudo cp relay-server.service /etc/systemd/system/
+#   sudo systemctl enable --now relay-server
+#   journalctl -u relay-server      (invite code is printed on first start)
+[Unit]
+Description=Relay chat server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=relay
+Environment=RELAY_DATA_DIR=/var/lib/relay
+# Listen on localhost only and put a TLS proxy (Caddy, nginx) in front.
+Environment=RELAY_BIND=127.0.0.1:8080
+Environment=RELAY_REGISTRATION=invite
+ExecStart=/usr/local/bin/relay-server
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/relay
+
+[Install]
+WantedBy=multi-user.target

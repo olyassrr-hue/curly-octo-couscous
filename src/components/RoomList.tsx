@@ -8,6 +8,7 @@ import {
   CloseIcon,
   HashIcon,
   LockIcon,
+  PlusIcon,
   SearchIcon,
 } from "./Icons";
 
@@ -19,6 +20,7 @@ interface RoomListProps {
   drawerOpen: boolean;
   onCloseDrawer: () => void;
   session: SessionInfo;
+  onNew: () => void;
 }
 
 interface Section {
@@ -34,6 +36,7 @@ export default function RoomList({
   drawerOpen,
   onCloseDrawer,
   session,
+  onNew,
 }: RoomListProps) {
   const [query, setQuery] = useState("");
 
@@ -67,6 +70,15 @@ export default function RoomList({
           <span className="room-list-eyebrow">{space ? "Space" : "Home"}</span>
           <h2 className="room-list-title">{space ? space.name : "All rooms"}</h2>
         </div>
+        <button
+          className="icon-btn"
+          type="button"
+          onClick={onNew}
+          aria-label="New room, space or message"
+          title="New room, space or message"
+        >
+          <PlusIcon size={18} />
+        </button>
         <button
           className="icon-btn drawer-close"
           type="button"
@@ -113,8 +125,8 @@ export default function RoomList({
             </p>
             <p className="room-list-empty-text">
               {space
-                ? "Join rooms from this space in any Matrix client. They will show up here."
-                : "Join or create rooms in any Matrix client. Relay will list them here."}
+                ? "Tap + to create a room here or browse public rooms to join."
+                : "Tap + to create a room, start a direct message or browse public rooms."}
             </p>
           </div>
         ) : sections.length === 0 ? (

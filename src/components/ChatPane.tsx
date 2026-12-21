@@ -208,7 +208,7 @@ export default function ChatPane({
             <p className="chat-topic chat-topic-muted">
               {room
                 ? `${room.members} ${room.members === 1 ? "member" : "members"}`
-                : "Matrix chat for desktop and iPhone"}
+                : "Relay chat"}
             </p>
           )}
         </div>
@@ -254,7 +254,7 @@ export default function ChatPane({
                   <div className="menu-account-text">
                     <span className="menu-account-name">{sessionLabel(session)}</span>
                     <span className="menu-account-id">{session.userId}</span>
-                    <span className="menu-account-server">{session.homeserver}</span>
+                    <span className="menu-account-server">{session.server}</span>
                   </div>
                 </div>
                 <div className="menu-divider" />

@@ -176,6 +176,12 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
   const attachment = message.attachment as Attachment;
   const eventId = message.eventId;
   const isImage = attachment.kind === "image";
+  // Images and voice memos load by themselves; big video and audio wait for a tap.
+  const autoLoad =
+    isImage ||
+    (attachment.kind === "audio" &&
+      (attachment.filename.startsWith("voice-memo") ||
+        (attachment.size ?? Number.POSITIVE_INFINITY) <= 2 * 1024 * 1024));
 
   const [url, setUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -189,7 +195,7 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
     setUrl(null);
     setError(null);
     setLightboxOpen(false);
-    if (!eventId || !isImage) {
+    if (!eventId || !autoLoad) {
       setLoading(false);
       return;
     }
@@ -207,7 +213,7 @@ function AttachmentView({ roomId, message, onError }: AttachmentViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [roomId, eventId, isImage]);
+  }, [roomId, eventId, autoLoad]);
 
   async function load(): Promise<string | null> {
     if (!eventId) {

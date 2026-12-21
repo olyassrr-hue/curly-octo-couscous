@@ -1,0 +1,81 @@
+name: Server
+
+on:
+  push:
+    paths:
+      - "server/**"
+      - "proto/**"
+      - "core/**"
+      - ".github/workflows/server.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (server + client core against it)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server -> target
+            . -> target
+      - name: Build the server
+        working-directory: server
+        run: cargo build --locked
+      - name: Start the server
+        working-directory: server
+        run: |
+          RELAY_DATA_DIR="$RUNNER_TEMP/relay" RELAY_BIND=127.0.0.1:18080 \
+            RELAY_REGISTRATION=invite RELAY_INVITE_CODE=testcode \
+            ./target/debug/relay-server > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:18080/health && break; sleep 1; done
+      - name: HTTP + WebSocket smoke test
+        working-directory: server
+        run: |
+          pip install websockets
+          python3 tests/smoke.py http://127.0.0.1:18080 testcode
+      - name: Client core end-to-end test
+        env:
+          RELAY_TEST_SERVER: http://127.0.0.1:18080
+          RELAY_TEST_INVITE: testcode
+        run: cargo test -p relay-core
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/server.log"
+
+  binaries:
+    name: Binary (${{ matrix.os }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            file: server/target/release/relay-server
+            name: relay-server-linux-x86_64
+          - os: windows-latest
+            file: server/target/release/relay-server.exe
+            name: relay-server-windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "server -> target"
+          key: release-${{ matrix.os }}
+      - name: Build
+        working-directory: server
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error

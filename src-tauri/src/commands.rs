@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use relay_core::{
-    BootstrapResponse, CoreError, LoginRequest, RoomView, SessionInfo, MAX_UPLOAD_BYTES,
+    BootstrapResponse, CoreError, LoginRequest, RoomSummary, RoomView, ServerSummary, SessionInfo,
+    SignUpRequest, MAX_UPLOAD_BYTES,
 };
 use tauri::State;
 
@@ -18,18 +19,48 @@ pub async fn bootstrap(state: State<'_, AppState>) -> CmdResult<BootstrapRespons
 }
 
 #[tauri::command]
+pub async fn server_summary(
+    state: State<'_, AppState>,
+    server: String,
+) -> CmdResult<ServerSummary> {
+    state.core.server_summary(&server).await.map_err(describe)
+}
+
+#[tauri::command]
 pub async fn login(
     state: State<'_, AppState>,
-    homeserver: String,
+    server: String,
     username: String,
     password: String,
 ) -> CmdResult<SessionInfo> {
     state
         .core
         .login(LoginRequest {
-            homeserver,
+            server,
             username,
             password,
+        })
+        .await
+        .map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn sign_up(
+    state: State<'_, AppState>,
+    server: String,
+    username: String,
+    password: String,
+    display_name: Option<String>,
+    invite_code: Option<String>,
+) -> CmdResult<SessionInfo> {
+    state
+        .core
+        .sign_up(SignUpRequest {
+            server,
+            username,
+            password,
+            display_name,
+            invite_code,
         })
         .await
         .map_err(describe)
@@ -79,6 +110,19 @@ pub async fn edit_message(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub async fn delete_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    event_id: String,
+) -> CmdResult<()> {
+    state
+        .core
+        .delete_message(&room_id, &event_id)
+        .await
+        .map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub async fn send_typing(
     state: State<'_, AppState>,
     room_id: String,
@@ -103,7 +147,7 @@ pub async fn send_attachment(
         .decode(data_base64.as_bytes())
         .map_err(|_| "The selected file could not be read.".to_owned())?;
     if data.len() > MAX_UPLOAD_BYTES {
-        return Err("The file is too large. Relay uploads files up to 10 MB.".to_owned());
+        return Err("The file is too large. Relay uploads files up to 25 MB.".to_owned());
     }
     state
         .core
@@ -126,6 +170,67 @@ pub async fn get_media(
     state
         .core
         .get_media(&room_id, &event_id)
+        .await
+        .map_err(describe)
+}
+
+#[tauri::command]
+pub async fn create_space(
+    state: State<'_, AppState>,
+    name: String,
+    public: bool,
+) -> CmdResult<String> {
+    state
+        .core
+        .create_space(&name, public)
+        .await
+        .map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn create_room(
+    state: State<'_, AppState>,
+    name: String,
+    topic: Option<String>,
+    space_id: Option<String>,
+    public: bool,
+) -> CmdResult<String> {
+    state
+        .core
+        .create_room(&name, topic.as_deref(), space_id.as_deref(), public)
+        .await
+        .map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn start_direct(state: State<'_, AppState>, user_id: String) -> CmdResult<String> {
+    state.core.start_direct(&user_id).await.map_err(describe)
+}
+
+#[tauri::command]
+pub async fn discover(state: State<'_, AppState>) -> CmdResult<Vec<RoomSummary>> {
+    state.core.discover().await.map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn join_room(state: State<'_, AppState>, room_id: String) -> CmdResult<()> {
+    state.core.join_room(&room_id).await.map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn leave_room(state: State<'_, AppState>, room_id: String) -> CmdResult<()> {
+    state.core.leave_room(&room_id).await.map_err(describe)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn invite_user(
+    state: State<'_, AppState>,
+    room_id: String,
+    user_id: String,
+) -> CmdResult<()> {
+    state
+        .core
+        .invite_user(&room_id, &user_id)
         .await
         .map_err(describe)
 }
