@@ -21,6 +21,9 @@ use crate::{
 /// Bucket that holds pictures and voice notes.
 pub(crate) const MEDIA_BUCKET: &str = "chat-media";
 
+/// How long the link that goes into a new row stays valid, in seconds.
+pub(crate) const MEDIA_LINK_SECONDS: u64 = 60 * 60 * 24 * 7;
+
 /// Connection details for one call.
 #[derive(Clone, Debug)]
 pub(crate) struct Conn {
@@ -49,6 +52,8 @@ pub(crate) struct Outgoing<'a> {
     pub media_type: Option<&'a str>,
     /// Name the file had on the phone.
     pub media_name: Option<&'a str>,
+    /// A ready link to the file, when one was made.
+    pub media_url: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -351,6 +356,10 @@ impl Supabase {
         if let Some(value) = draft.media_name {
             payload["media_name"] = json!(value);
             extra.push("media_name");
+        }
+        if let Some(value) = draft.media_url {
+            payload["media_url"] = json!(value);
+            extra.push("media_url");
         }
 
         match self.post_row(conn, &payload).await {
@@ -728,15 +737,17 @@ struct MessageRow {
     author_id: String,
     #[serde(default)]
     author_name: String,
+    /// Words. A file-only row leaves this `EMPTY`, and an old row may hold
+    /// null, so the text is optional.
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     created_at: String,
     #[serde(default)]
     media_kind: Option<String>,
     #[serde(default)]
     media_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_i32")]
     media_duration_ms: Option<i32>,
     #[serde(default)]
     media_type: Option<String>,
@@ -763,12 +774,13 @@ impl MessageRow {
             } else {
                 self.author_name
             },
-            body: self.body,
+            body: self.body.unwrap_or_default(),
             created_at: self.created_at,
             send_state: SendState::Sent,
             media_kind: self
                 .media_kind
-                .filter(|value| !value.trim().is_empty())
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "text".to_owned()),
             media_path: self.media_path.filter(|value| !value.trim().is_empty()),
             media_duration_ms: self.media_duration_ms,
@@ -788,15 +800,40 @@ fn read_rows(value: Value) -> Vec<MessageRow> {
         other => vec![other],
     };
     list.into_iter()
-        .filter_map(|row| serde_json::from_value::<MessageRow>(row).ok())
+        .filter_map(|row| match serde_json::from_value::<MessageRow>(row) {
+            Ok(row) => Some(row),
+            Err(error) => {
+                // Say why a row was skipped, so the cause can be found.
+                eprintln!("relay: skipped a message row: {error}");
+                None
+            }
+        })
         .filter(|row| !row.id.trim().is_empty())
         .collect()
+}
+
+/// Reads a length in milliseconds. It may arrive as a number, a string or
+/// null, so a row with an odd value is still read.
+fn optional_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let number = match value {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    Ok(number.map(|value| value.clamp(0, i64::from(i32::MAX)) as i32))
 }
 
 /// True when Supabase refused a column the table does not have.
 fn names_unknown_column(error: &CoreError) -> bool {
     let text = error.to_string().to_lowercase();
-    (text.contains("media_type") || text.contains("media_name") || text.contains("pgrst204"))
+    (text.contains("media_type")
+        || text.contains("media_name")
+        || text.contains("media_url")
+        || text.contains("pgrst204"))
         && (text.contains("column") || text.contains("schema"))
 }
 

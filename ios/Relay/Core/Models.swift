@@ -77,8 +77,75 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     /// A ready link, when the row carries one.
     var mediaUrl: String?
 
-    private static let imageEndings = [".jpg", ".jpeg", ".png", ".heic", ".webp"]
-    private static let audioEndings = [".m4a", ".mp4", ".aac", ".caf", ".wav"]
+    /// Reads a row that may miss any field. An old text row has no
+    /// `media_kind`, a file row may have no words, and an old database may
+    /// have no `media_url` or `media_type`. Only a row with no id is skipped,
+    /// and that reason goes to the console.
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        guard let id = Self.text(box, .id), !id.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .id,
+                in: box,
+                debugDescription: "A message row has no id."
+            )
+        }
+        self.id = id
+        let client = Self.text(box, .clientMsgId) ?? ""
+        self.clientMsgId = client.isEmpty ? id : client
+        self.roomId = Self.text(box, .roomId) ?? ""
+        self.authorId = Self.text(box, .authorId) ?? ""
+        let name = Self.text(box, .authorName) ?? ""
+        self.authorName = name.isEmpty ? "Someone" : name
+        self.body = Self.text(box, .body) ?? ""
+        self.createdAt = Self.text(box, .createdAt) ?? ""
+        let state = (try? box.decodeIfPresent(SendState.self, forKey: .sendState)) ?? nil
+        self.sendState = state ?? .sent
+        let kind = Self.text(box, .mediaKind) ?? ""
+        self.mediaKind = kind.isEmpty ? MediaKind.text.rawValue : kind.lowercased()
+        self.mediaPath = Self.cleaned(Self.text(box, .mediaPath))
+        self.mediaDurationMs = Self.number(box, .mediaDurationMs)
+        self.mediaType = Self.cleaned(Self.text(box, .mediaType))
+        self.mediaName = Self.cleaned(Self.text(box, .mediaName))
+        self.mediaUrl = Self.cleaned(Self.text(box, .mediaUrl))
+    }
+
+    private static func text(
+        _ box: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys
+    ) -> String? {
+        (try? box.decodeIfPresent(String.self, forKey: key)) ?? nil
+    }
+
+    /// Reads a length that may arrive as a number or as text.
+    private static func number(
+        _ box: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys
+    ) -> Int? {
+        if let value = (try? box.decodeIfPresent(Int.self, forKey: key)) ?? nil {
+            return value
+        }
+        if let value = (try? box.decodeIfPresent(Double.self, forKey: key)) ?? nil {
+            return Int(value.rounded())
+        }
+        if let text = text(box, key), let value = Double(text) {
+            return Int(value.rounded())
+        }
+        return nil
+    }
+
+    private static func cleaned(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static let imageEndings = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "tiff",
+    ]
+    private static let audioEndings = [
+        "m4a", "mp4", "aac", "caf", "wav", "mp3", "aiff", "ogg", "opus", "flac",
+    ]
 
     var date: Date { RelayDate.parse(createdAt) ?? .distantPast }
 
@@ -96,20 +163,25 @@ struct ChatMessage: Codable, Identifiable, Equatable {
         if let stated, stated != .text { return stated }
         guard let file = mediaFile else { return stated ?? .text }
         let type = (mediaType ?? "").lowercased()
-        let name = (mediaName ?? file).lowercased()
-        if type.hasPrefix("image/") || Self.imageEndings.contains(where: name.hasSuffix) {
+        let ending = RemoteFile.fileExtension(mediaName ?? file)
+        if type.hasPrefix("image/") || Self.imageEndings.contains(ending) {
             return .image
         }
-        if type.hasPrefix("audio/") || Self.audioEndings.contains(where: name.hasSuffix) {
+        if type.hasPrefix("audio/") || Self.audioEndings.contains(ending) {
             return .audio
         }
         return stated ?? .text
     }
 
-    var isImage: Bool { kind == .image && mediaFile != nil }
-    var isAudio: Bool { kind == .audio && mediaFile != nil }
+    /// True when the row points at a file, by stored path or by a link.
+    var hasFile: Bool {
+        mediaFile != nil || !(Self.cleaned(mediaUrl) ?? "").isEmpty
+    }
+
+    var isImage: Bool { kind == .image && hasFile }
+    var isAudio: Bool { kind == .audio && hasFile }
     /// A row points at a file, but nothing says what kind it is.
-    var isUnknownFile: Bool { kind == .text && mediaFile != nil }
+    var isUnknownFile: Bool { kind == .text && hasFile }
 
     /// Shown at once from the row, before any file is fetched.
     var durationText: String {

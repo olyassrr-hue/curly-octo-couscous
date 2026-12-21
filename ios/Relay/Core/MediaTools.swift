@@ -93,19 +93,52 @@ enum ThumbnailLoader {
     }
 }
 
-/// Loads one picture from a short-lived link at a small size.
+/// Reads the bytes of one file. A refused status or an empty answer gives
+/// nil, so the caller can try the next link.
+enum RemoteFile {
+    static func data(from url: URL) async throws -> Data? {
+        let (data, response) = try await URLSession.shared.data(from: url)
+        if let http = response as? HTTPURLResponse, !(200..<299).contains(http.statusCode) {
+            return nil
+        }
+        guard !data.isEmpty else { return nil }
+        return data
+    }
+
+    /// The file type a name or a path carries. Used when a row has no MIME
+    /// type, so the player still knows the format.
+    static func fileExtension(_ text: String?) -> String {
+        guard let text else { return "" }
+        let clean = text.split(separator: "?").first.map(String.init) ?? text
+        return (clean as NSString).pathExtension.lowercased()
+    }
+}
+
+/// A decoded picture that travels back from the decode task. The value owns
+/// its image and nobody else reads it, so the hand-over is safe.
+struct DecodedPicture: @unchecked Sendable {
+    let image: UIImage?
+
+    init(_ image: UIImage?) {
+        self.image = image
+    }
+}
+
+/// Loads one picture from the first link that answers at a small size.
 ///
-/// This replaces SwiftUI `AsyncImage`, which decodes the whole file on the
-/// cooperative thread pool. Here the download is a plain async URLSession call
-/// and the decode runs detached through ImageIO, so a big photo stays small in
-/// memory. A failure shows a short label; it never ends the task.
+/// Nothing is forced. A bad link, a refused status, empty bytes or bytes that
+/// are not a picture all end in a short "Tap to retry" card.
 struct RemoteImage: View {
-    let url: URL?
+    let urls: [URL]
     let maxPixel: CGFloat
 
     @State private var image: UIImage?
     @State private var failed = false
     @State private var attempt = 0
+
+    private var key: String {
+        urls.map(\.absoluteString).joined(separator: "|")
+    }
 
     var body: some View {
         ZStack {
@@ -114,24 +147,26 @@ struct RemoteImage: View {
                     .resizable()
                     .scaledToFit()
             } else if failed {
-                // The card is a button, so a second try costs one tap.
                 Button {
                     attempt += 1
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("Tap to retry")
+                        Text("Picture did not load")
                             .font(.system(size: 11))
+                        Text("Tap to retry")
+                            .font(.system(size: 10))
                     }
                     .foregroundStyle(Theme.muted)
+                    .multilineTextAlignment(.center)
                 }
                 .buttonStyle(.plain)
             } else {
                 ProgressView().tint(Theme.muted)
             }
         }
-        .task(id: "\(url?.absoluteString ?? "none")#\(attempt)") {
+        .task(id: "\(key)#\(attempt)") {
             await load()
         }
     }
@@ -139,34 +174,26 @@ struct RemoteImage: View {
     private func load() async {
         image = nil
         failed = false
-        guard let url else {
+        guard !urls.isEmpty else {
             // The row has no link yet. Keep the spinner rather than fail.
             return
         }
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            try Task.checkCancellation()
-            if let http = response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode) {
-                failed = true
-                return
-            }
-            guard !data.isEmpty else {
-                failed = true
-                return
-            }
             let limit = max(64, maxPixel)
-            let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
-                autoreleasepool {
-                    ThumbnailLoader.image(from: data, maxPixel: limit)
+            for url in urls {
+                try Task.checkCancellation()
+                guard let data = try await RemoteFile.data(from: url) else { continue }
+                try Task.checkCancellation()
+                let decoded = await Task.detached(priority: .utility) {
+                    DecodedPicture(ThumbnailLoader.image(from: data, maxPixel: limit))
+                }.value
+                try Task.checkCancellation()
+                if let picture = decoded.image {
+                    image = picture
+                    return
                 }
-            }.value
-            try Task.checkCancellation()
-            guard let decoded else {
-                failed = true
-                return
             }
-            image = decoded
+            failed = true
         } catch is CancellationError {
             // The row went away. Nothing to show.
         } catch {
@@ -251,7 +278,7 @@ final class VoiceRecorder: ObservableObject {
         try? session.setActive(true)
 
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("relay-\\(UUID().uuidString).m4a")
+            .appendingPathComponent("relay-\(UUID().uuidString).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44_100,
@@ -317,9 +344,10 @@ final class VoiceRecorder: ObservableObject {
 
 /// Plays one voice note at a time.
 ///
-/// Nothing is fetched and no player is made until the person taps. Every step
-/// can fail, and a failure becomes a short label on the row. None of the work
-/// is forced, so a bad link or a bad file cannot end the app.
+/// Opening a room does nothing here: no link, no download and no player until
+/// a tap. Each link is tried in turn. The file is written to a temporary
+/// folder and the player is made inside `do`/`catch`, so a bad link or a bad
+/// file becomes a short message on the row and never ends the app.
 @MainActor
 final class VoicePlayer: ObservableObject {
     enum Phase: Equatable {
@@ -336,10 +364,14 @@ final class VoicePlayer: ObservableObject {
     private var player: AVAudioPlayer?
     private var loadTask: Task<Void, Never>?
     private var ticker: Timer?
+    private var tempFile: URL?
 
-    /// Starts the note, or stops it when it is the one that plays. `urlProvider`
-    /// runs on the first tap only.
-    func toggle(path: String, urlProvider: @escaping @MainActor () async -> URL?) {
+    /// Starts the note, or stops it when it is the one that plays.
+    func toggle(
+        path: String,
+        name: String?,
+        urlProvider: @escaping @MainActor () async -> [URL]
+    ) {
         if self.path == path, phase == .loading || phase == .playing {
             stop()
             return
@@ -349,49 +381,75 @@ final class VoicePlayer: ObservableObject {
         phase = .loading
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let url = await urlProvider()
+            let links = await urlProvider()
             guard !Task.isCancelled else { return }
-            guard let url else {
+            guard !links.isEmpty else {
                 self.fail("Could not reach the file.")
                 return
             }
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                try Task.checkCancellation()
-                if let http = response as? HTTPURLResponse,
-                   !(200..<300).contains(http.statusCode) {
-                    self.fail("The server refused the voice note.")
+            var reason = "Could not play this voice note."
+            for url in links {
+                do {
+                    guard let data = try await RemoteFile.data(from: url) else {
+                        reason = "The server refused the voice note."
+                        continue
+                    }
+                    try Task.checkCancellation()
+                    try self.start(data: data, name: name, path: path)
                     return
-                }
-                guard !data.isEmpty else {
-                    self.fail("The voice note is empty.")
+                } catch is CancellationError {
                     return
+                } catch {
+                    reason = Self.reason(for: error)
                 }
-                try self.start(data: data)
-            } catch is CancellationError {
-                // The person stopped it. Nothing to show.
-            } catch {
-                self.fail("Could not play this voice note.")
             }
+            self.fail(reason)
         }
     }
 
-    private func start(data: Data) throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default)
-        try session.setActive(true)
-        let player = try AVAudioPlayer(data: data)
-        player.prepareToPlay()
-        guard player.play() else {
-            throw VoicePlayerError.couldNotStart
-        }
-        self.player = player
-        phase = .playing
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkEnded()
+    private func start(data: Data, name: String?, path: String) throws {
+        let file = try Self.write(data: data, name: name ?? path)
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let player = try AVAudioPlayer(contentsOf: file)
+            player.prepareToPlay()
+            guard player.play() else {
+                throw VoicePlayerError.couldNotStart
             }
+            self.player = player
+            tempFile = file
+            phase = .playing
+            ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
+                [weak self] _ in
+                Task { @MainActor in
+                    self?.checkEnded()
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
         }
+    }
+
+    /// Writes the bytes to a temporary file whose ending names the format.
+    /// The ending comes from the file name or the stored path when the row has
+    /// no MIME type.
+    private static func write(data: Data, name: String) throws -> URL {
+        let found = RemoteFile.fileExtension(name)
+        let ending = found.isEmpty ? "m4a" : found
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay-play-\(UUID().uuidString).\(ending)")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func reason(for error: Error) -> String {
+        if let voice = error as? VoicePlayerError, let text = voice.errorDescription {
+            return text
+        }
+        return "Could not play this voice note."
     }
 
     private func checkEnded() {
@@ -407,6 +465,7 @@ final class VoicePlayer: ObservableObject {
         player = nil
         ticker?.invalidate()
         ticker = nil
+        removeTempFile()
         phase = .failed(text)
     }
 
@@ -417,12 +476,20 @@ final class VoicePlayer: ObservableObject {
         player = nil
         ticker?.invalidate()
         ticker = nil
+        removeTempFile()
         phase = .idle
         path = nil
         try? AVAudioSession.sharedInstance().setActive(
             false,
             options: .notifyOthersOnDeactivation
         )
+    }
+
+    private func removeTempFile() {
+        if let tempFile {
+            try? FileManager.default.removeItem(at: tempFile)
+        }
+        tempFile = nil
     }
 }
 

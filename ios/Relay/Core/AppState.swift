@@ -247,7 +247,10 @@ final class AppState: ObservableObject {
             messages[roomId] = Self.merge(local: messages[roomId] ?? [], server: view.messages)
             members[roomId] = view.members
             if syncPhase != .connected { syncPhase = .connected }
+            print("relay: room \(roomId) has \(view.messages.count) messages")
         } catch {
+            // Keep what the room already shows and say why it failed.
+            print("relay: could not load room \(roomId): \(error.localizedDescription)")
             syncPhase = .error
         }
     }
@@ -306,17 +309,43 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The link for one message: the ready link on the row when there is one,
-    /// else a short-lived link, else the plain storage path of the project.
+    /// The first link for one message, or nil when the row has no file.
     func mediaURL(for message: ChatMessage) async -> URL? {
+        await mediaLinks(for: message).first
+    }
+
+    /// Every way to one file, best first: the link on the row, a new
+    /// short-lived link, the public object link, then the signed-in link.
+    /// The views try each in turn, so a private bucket and a public bucket
+    /// both work, and a stale link is not the end.
+    func mediaLinks(for message: ChatMessage) async -> [URL] {
+        var links: [URL] = []
         if let direct = Self.absoluteLink(message.mediaUrl, projectURL: savedProjectURL) {
-            return direct
+            links.append(direct)
         }
-        guard let path = message.mediaFile else { return nil }
-        if let signed = await mediaURL(path) {
-            return signed
+        if let path = message.mediaFile {
+            if let signed = await mediaURL(path), !links.contains(signed) {
+                links.append(signed)
+            }
+            if let open = Self.storageLink(
+                projectURL: savedProjectURL,
+                path: path,
+                access: "public"
+            ), !links.contains(open) {
+                links.append(open)
+            }
+            if let guarded = Self.storageLink(
+                projectURL: savedProjectURL,
+                path: path,
+                access: "authenticated"
+            ), !links.contains(guarded) {
+                links.append(guarded)
+            }
         }
-        return Self.storageLink(projectURL: savedProjectURL, path: path)
+        if links.isEmpty {
+            print("relay: message \(message.id) has no file link")
+        }
+        return links
     }
 
     /// Reads a link the row or the core sent. A relative path gets the project
@@ -335,17 +364,28 @@ final class AppState: ObservableObject {
     /// Last try: the object path inside the private bucket, with each part of
     /// the path escaped. The phone may still be refused, and then the row shows
     /// a retry card instead of ending the app.
-    private static func storageLink(projectURL: String, path: String) -> URL? {
+    private static func storageLink(
+        projectURL: String,
+        path: String,
+        access: String
+    ) -> URL? {
         let base = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty else { return nil }
-        let escaped = path
+        let clean = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        if clean.hasPrefix("http://") || clean.hasPrefix("https://") {
+            return URL(string: clean)
+        }
+        let escaped = clean
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             .split(separator: "/", omittingEmptySubsequences: true)
-            .map { part in
-                part.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
+            .map { part -> String in
+                let text = String(part)
+                return text.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? text
             }
             .joined(separator: "/")
         guard !escaped.isEmpty else { return nil }
-        return URL(string: "\(base)/storage/v1/object/authenticated/chat-media/\(escaped)")
+        return URL(string: "\(base)/storage/v1/object/\(access)/chat-media/\(escaped)")
     }
 
     /// Writes the picture to a temporary file, lets the core upload it and
@@ -413,10 +453,11 @@ final class AppState: ObservableObject {
                 rooms = Self.sorted(list)
             }
         case "timelineUpdated":
-            guard
-                let roomId = event["roomId"] as? String,
-                let list: [ChatMessage] = decode(event["messages"])
-            else { return }
+            guard let roomId = event["roomId"] as? String else { return }
+            guard let list: [ChatMessage] = decode(event["messages"]) else {
+                print("relay: could not read the timeline for room \(roomId)")
+                return
+            }
             messages[roomId] = list
         case "membersUpdated":
             guard

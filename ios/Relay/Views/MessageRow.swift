@@ -15,7 +15,7 @@ struct MessageRow: View {
     /// Where the picture link stands. A failure becomes a card, never a stop.
     private enum LinkState: Equatable {
         case pending
-        case ready(URL)
+        case ready([URL])
         case missing
     }
 
@@ -83,8 +83,8 @@ struct MessageRow: View {
         .fullScreenCover(isPresented: $showingPicture) {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if case .ready(let url) = pictureLink {
-                    RemoteImage(url: url, maxPixel: 2000)
+                if case .ready(let urls) = pictureLink {
+                    RemoteImage(urls: urls, maxPixel: 2000)
                         .ignoresSafeArea()
                 }
             }
@@ -98,8 +98,8 @@ struct MessageRow: View {
         ZStack {
             RoundedRectangle(cornerRadius: 12).fill(Theme.composer)
             switch pictureLink {
-            case .ready(let url):
-                RemoteImage(url: url, maxPixel: 440)
+            case .ready(let urls):
+                RemoteImage(urls: urls, maxPixel: 440)
             case .pending:
                 ProgressView().tint(Theme.muted)
             case .missing:
@@ -200,17 +200,22 @@ struct MessageRow: View {
         if force {
             pictureLink = .pending
         }
-        guard let url = await app.mediaURL(for: message) else {
+        let links = await app.mediaLinks(for: message)
+        guard !links.isEmpty else {
             pictureLink = .missing
             return
         }
-        pictureLink = .ready(url)
+        pictureLink = .ready(links)
     }
 
-    /// The link and the file are fetched here, on the first tap and not before.
+    /// The links and the file are fetched here, on the first tap and not
+    /// before. Opening the room only draws the length from the row.
     private func toggleVoice() {
-        voice.toggle(path: voiceKey) {
-            await app.mediaURL(for: message)
+        voice.toggle(
+            path: voiceKey,
+            name: message.mediaName ?? message.mediaFile
+        ) {
+            await app.mediaLinks(for: message)
         }
     }
 
@@ -235,6 +240,7 @@ struct MessageRow: View {
             }
             .buttonStyle(.plain)
             .padding(.bottom, 2)
+            .fixedSize(horizontal: true, vertical: false)
         case .sent:
             EmptyView()
         }

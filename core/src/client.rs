@@ -14,7 +14,7 @@ use crate::{
         BootstrapResponse, CreateRoomRequest, MediaKind, MemberSummary, Message, RoomSummary,
         RoomView, SendState, SessionInfo, SyncPhase,
     },
-    protocol::{AuthTokens, Conn, Outgoing, Supabase},
+    protocol::{AuthTokens, Conn, Outgoing, Supabase, MEDIA_LINK_SECONDS},
     MAX_MEDIA_BYTES, MAX_MESSAGE_BYTES,
 };
 
@@ -666,7 +666,7 @@ impl Core {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(CoreError::invalid("That message is too long."));
         }
-        self.send_entry(room_id, body, MediaKind::Text, None, None, None, None)
+        self.send_entry(room_id, body, MediaKind::Text, None, None, None, None, None)
             .await
     }
 
@@ -728,8 +728,25 @@ impl Core {
             anon_key: session.anon_key.clone(),
             access_token: session.access_token.clone(),
         };
+        // Wait for the file to land before the row points at it. A failed
+        // upload stops here, so no message names a missing file.
         self.upload_file(&conn, &object_path, bytes, content_type)
             .await?;
+
+        // A ready link goes into the row, so a phone that cannot sign a new
+        // one still has a second way in. A bad link is not fatal.
+        let media_url = match self
+            .inner
+            .http
+            .sign_media(&conn, &object_path, MEDIA_LINK_SECONDS)
+            .await
+        {
+            Ok(link) => Some(link),
+            Err(error) => {
+                eprintln!("relay: could not sign the new file: {error}");
+                None
+            }
+        };
 
         self.send_entry(
             room_id,
@@ -739,6 +756,7 @@ impl Core {
             duration_ms,
             Some(content_type.to_owned()),
             Some(file_name),
+            media_url,
         )
         .await
     }
@@ -746,8 +764,13 @@ impl Core {
     /// A short-lived link to one stored file, so the app can draw it or play
     /// it. The bucket is private; this link is the only way in.
     pub async fn media_url(&self, media_path: &str) -> Result<String, CoreError> {
-        if media_path.trim().is_empty() {
+        let media_path = media_path.trim();
+        if media_path.is_empty() {
             return Err(CoreError::invalid("That message has no file."));
+        }
+        // A row may already hold a full link.
+        if media_path.starts_with("http://") || media_path.starts_with("https://") {
+            return Ok(media_path.to_owned());
         }
         let conn = self.conn().await?;
         match self.inner.http.sign_media(&conn, media_path, 3600).await {
@@ -768,6 +791,7 @@ impl Core {
         duration_ms: Option<i32>,
         media_type: Option<String>,
         media_name: Option<String>,
+        media_url: Option<String>,
     ) -> Result<Message, CoreError> {
         let session = self.inner.session.lock().await.clone();
         if session.access_token.is_empty() || session.user_id.is_empty() {
@@ -789,7 +813,7 @@ impl Core {
             media_duration_ms: duration_ms,
             media_type: media_type.clone(),
             media_name: media_name.clone(),
-            media_url: None,
+            media_url: media_url.clone(),
         };
         self.cache_message(local);
         self.emit_timeline(room_id);
@@ -804,6 +828,7 @@ impl Core {
                 duration_ms,
                 media_type.as_deref(),
                 media_name.as_deref(),
+                media_url.as_deref(),
                 &client_msg_id,
             )
             .await
@@ -867,6 +892,7 @@ impl Core {
                 existing.media_duration_ms,
                 existing.media_type.as_deref(),
                 existing.media_name.as_deref(),
+                existing.media_url.as_deref(),
                 client_msg_id,
             )
             .await
@@ -994,6 +1020,7 @@ impl Core {
         duration_ms: Option<i32>,
         media_type: Option<&str>,
         media_name: Option<&str>,
+        media_url: Option<&str>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
         let conn = Conn {
@@ -1012,6 +1039,7 @@ impl Core {
                 duration_ms,
                 media_type,
                 media_name,
+                media_url,
                 client_msg_id,
             )
             .await
@@ -1028,6 +1056,7 @@ impl Core {
                     duration_ms,
                     media_type,
                     media_name,
+                    media_url,
                     client_msg_id,
                 )
                 .await
@@ -1048,6 +1077,7 @@ impl Core {
         duration_ms: Option<i32>,
         media_type: Option<&str>,
         media_name: Option<&str>,
+        media_url: Option<&str>,
         client_msg_id: &str,
     ) -> Result<Message, CoreError> {
         let draft = Outgoing {
@@ -1057,6 +1087,7 @@ impl Core {
             media_duration_ms: duration_ms,
             media_type,
             media_name,
+            media_url,
         };
         self.inner
             .http
