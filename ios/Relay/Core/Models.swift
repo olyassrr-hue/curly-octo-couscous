@@ -77,6 +77,23 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     /// A ready link, when the row carries one.
     var mediaUrl: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case clientMsgId
+        case roomId
+        case authorId
+        case authorName
+        case body
+        case createdAt
+        case sendState
+        case mediaKind
+        case mediaPath
+        case mediaDurationMs
+        case mediaType
+        case mediaName
+        case mediaUrl
+    }
+
     /// Reads a row that may miss any field. An old text row has no
     /// `media_kind`, a file row may have no words, and an old database may
     /// have no `media_url` or `media_type`. Only a row with no id is skipped,
