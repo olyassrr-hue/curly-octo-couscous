@@ -324,14 +324,19 @@ impl RelayCore {
 
     async fn start_session(&self, saved: SavedSession) {
         let info = Self::info_of(&saved);
-        let core = self.clone();
-        let task = tokio::spawn(async move { core.stream_loop().await });
+        // The session must exist before the stream task starts: the task reads
+        // its credentials from it and would otherwise find nothing and quit.
         *self.inner.active.lock().await = Some(Active {
             saved,
             rooms: Vec::new(),
             timelines: HashMap::new(),
-            task: Some(task),
+            task: None,
         });
+        let core = self.clone();
+        let task = tokio::spawn(async move { core.stream_loop().await });
+        if let Some(active) = self.inner.active.lock().await.as_mut() {
+            active.task = Some(task);
+        }
         self.emit(CoreEvent::SessionChanged {
             session: Some(info),
         });
