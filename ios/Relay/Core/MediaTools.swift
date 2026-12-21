@@ -93,15 +93,134 @@ enum ThumbnailLoader {
     }
 }
 
+/// Decoded pictures kept for a while, so scrolling back to a row does not
+/// download and decode the same file again. The cache empties itself under
+/// memory pressure.
+final class PictureCache {
+    static let shared = PictureCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 40 * 1024 * 1024
+    }
+
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, for key: String) {
+        let width = max(1, image.size.width * image.scale)
+        let height = max(1, image.size.height * image.scale)
+        cache.setObject(image, forKey: key as NSString, cost: Int(width * height * 4))
+    }
+}
+
+/// Lets only a few pictures download and decode at the same time. A room full
+/// of photos used to start them all at once.
+actor PictureGate {
+    static let shared = PictureGate(limit: 3)
+
+    private let limit: Int
+    private var running = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    private func enter() async {
+        if running < limit {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    private func leave() {
+        if waiting.isEmpty {
+            running -= 1
+        } else {
+            waiting.removeFirst().resume()
+        }
+    }
+
+    func run<T>(_ work: () async -> T) async -> T {
+        await enter()
+        let value = await work()
+        leave()
+        return value
+    }
+}
+
+extension ThumbnailLoader {
+    /// Longest side, in pixels, that is still decoded. Anything bigger is
+    /// treated as a damaged file instead of risking the memory.
+    private static let maxSourcePixels = 200_000_000
+
+    /// Decodes a small picture straight from a file on disk. The full photo is
+    /// never held in memory.
+    static func image(fromFile url: URL, maxPixel: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+              CGImageSourceGetCount(source) > 0
+        else {
+            return nil
+        }
+        if let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = info[kCGImagePropertyPixelWidth] as? Int,
+           let height = info[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0, width * height > maxSourcePixels {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(max(64, maxPixel)),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    /// Downloads one picture to a temporary file, checks the answer and
+    /// decodes a small copy. Returns nil for any failure; never traps.
+    static func download(url: URL, maxPixel: CGFloat) async -> UIImage? {
+        do {
+            let (fileURL, response) = try await URLSession.shared.download(from: url)
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                return nil
+            }
+            let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard size > 0 else { return nil }
+            return await Task.detached(priority: .utility) { () -> UIImage? in
+                autoreleasepool {
+                    ThumbnailLoader.image(fromFile: fileURL, maxPixel: maxPixel)
+                }
+            }.value
+        } catch {
+            return nil
+        }
+    }
+}
+
 /// Loads one picture from a short-lived link at a small size.
 ///
-/// This replaces SwiftUI `AsyncImage`, which decodes the whole file on the
-/// cooperative thread pool. Here the download is a plain async URLSession call
-/// and the decode runs detached through ImageIO, so a big photo stays small in
-/// memory. A failure shows a short label; it never ends the task.
+/// The file goes to disk and ImageIO decodes a thumbnail from there, a few
+/// pictures at a time, and the result is cached. A failure shows a retry card;
+/// it never ends the task or the app.
 struct RemoteImage: View {
     let url: URL?
     let maxPixel: CGFloat
+    /// Called when the person taps retry. The owner can fetch a fresh link
+    /// (the old one may have expired). Without it the same link is tried again.
+    var onRetry: (() -> Void)? = nil
 
     @State private var image: UIImage?
     @State private var failed = false
@@ -116,13 +235,19 @@ struct RemoteImage: View {
             } else if failed {
                 // The card is a button, so a second try costs one tap.
                 Button {
-                    attempt += 1
+                    if let onRetry {
+                        onRetry()
+                    } else {
+                        attempt += 1
+                    }
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("Tap to retry")
+                        Text("Picture did not load")
                             .font(.system(size: 11))
+                        Text("Tap to retry")
+                            .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(Theme.muted)
                 }
@@ -137,41 +262,31 @@ struct RemoteImage: View {
     }
 
     private func load() async {
-        image = nil
         failed = false
         guard let url else {
             // The row has no link yet. Keep the spinner rather than fail.
+            image = nil
             return
         }
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            try Task.checkCancellation()
-            if let http = response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode) {
-                failed = true
-                return
-            }
-            guard !data.isEmpty else {
-                failed = true
-                return
-            }
-            let limit = max(64, maxPixel)
-            let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
-                autoreleasepool {
-                    ThumbnailLoader.image(from: data, maxPixel: limit)
-                }
-            }.value
-            try Task.checkCancellation()
-            guard let decoded else {
-                failed = true
-                return
-            }
-            image = decoded
-        } catch is CancellationError {
-            // The row went away. Nothing to show.
-        } catch {
-            failed = true
+        let key = "\(url.absoluteString)#\(Int(maxPixel))"
+        if let hit = PictureCache.shared.image(for: key) {
+            image = hit
+            return
         }
+        image = nil
+        let limit = max(64, maxPixel)
+        let decoded = await PictureGate.shared.run { () -> UIImage? in
+            if Task.isCancelled { return nil }
+            return await ThumbnailLoader.download(url: url, maxPixel: limit)
+        }
+        // The row went away or the link changed: nothing to show, not a failure.
+        if Task.isCancelled { return }
+        guard let decoded else {
+            failed = true
+            return
+        }
+        PictureCache.shared.store(decoded, for: key)
+        image = decoded
     }
 }
 

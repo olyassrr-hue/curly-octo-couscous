@@ -84,7 +84,7 @@ struct MessageRow: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if case .ready(let url) = pictureLink {
-                    RemoteImage(url: url, maxPixel: 2000)
+                    RemoteImage(url: url, maxPixel: 1600, onRetry: refreshPictureLink)
                         .ignoresSafeArea()
                 }
             }
@@ -99,12 +99,12 @@ struct MessageRow: View {
             RoundedRectangle(cornerRadius: 12).fill(Theme.composer)
             switch pictureLink {
             case .ready(let url):
-                RemoteImage(url: url, maxPixel: 440)
+                RemoteImage(url: url, maxPixel: 440, onRetry: refreshPictureLink)
             case .pending:
                 ProgressView().tint(Theme.muted)
             case .missing:
                 mediaProblem(title: "Picture did not load") {
-                    Task { await loadPictureLink(force: true) }
+                    refreshPictureLink()
                 }
             }
         }
@@ -194,6 +194,14 @@ struct MessageRow: View {
             return reason
         }
         return message.durationText
+    }
+
+    /// The old link may have expired, so forget it and ask for a new one.
+    private func refreshPictureLink() {
+        if let path = message.mediaFile {
+            app.forgetMediaURL(path)
+        }
+        Task { await loadPictureLink(force: true) }
     }
 
     private func loadPictureLink(force: Bool = false) async {

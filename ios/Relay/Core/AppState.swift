@@ -289,6 +289,11 @@ final class AppState: ObservableObject {
     /// Short-lived links to stored files, kept until shortly before they die.
     private var signedLinks: [String: (url: URL, expires: Date)] = [:]
 
+    /// Drops a remembered link, so the next request asks for a fresh one.
+    func forgetMediaURL(_ path: String) {
+        signedLinks[path] = nil
+    }
+
     func mediaURL(_ path: String) async -> URL? {
         if let hit = signedLinks[path], hit.expires > Date() {
             return hit.url
