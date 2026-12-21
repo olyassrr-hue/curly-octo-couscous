@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -52,18 +52,6 @@ jobs:
       - name: Server log
         if: failure()
         run: cat "$RUNNER_TEMP/server.log"
-      - name: TEMP debug logs to branch
-        if: failure()
-        run: |
-          mkdir -p /tmp/l
-          tail -n 120 "$RUNNER_TEMP/core-test.log" > /tmp/l/core-test.tail || true
-          tail -n 80 "$RUNNER_TEMP/server.log" > /tmp/l/server.tail || true
-          git config user.name ci; git config user.email ci@example.com
-          git checkout --orphan ci-logs-server
-          git rm -rf . >/dev/null 2>&1 || true
-          mkdir -p logs; cp /tmp/l/* logs/
-          git add logs; git commit -m "server test logs" || true
-          git push -f origin ci-logs-server
 
   binaries:
     name: Binary (${{ matrix.os }})

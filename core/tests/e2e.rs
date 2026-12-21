@@ -208,8 +208,8 @@ async fn two_clients_chat() {
     a.send_attachment(&general, "tiny.png", "image/png", png.clone())
         .await
         .unwrap();
-    let att_msg = match wait_for(&mut rx_b, "b sees the upload", |e| matches!(e, CoreEvent::TimelineUpdated { messages, .. } if messages.iter().any(|m| m.attachment.is_some()))).await {
-        CoreEvent::TimelineUpdated { messages, .. } => messages.into_iter().find(|m| m.attachment.is_some()).unwrap(),
+    let att_msg = match wait_for(&mut rx_b, "b sees the upload", |e| matches!(e, CoreEvent::TimelineUpdated { messages, .. } if messages.iter().any(|m| m.attachment.as_ref().is_some_and(|a| a.filename == "tiny.png")))).await {
+        CoreEvent::TimelineUpdated { messages, .. } => messages.into_iter().find(|m| m.attachment.as_ref().is_some_and(|a| a.filename == "tiny.png")).unwrap(),
         _ => unreachable!(),
     };
     assert_eq!(
