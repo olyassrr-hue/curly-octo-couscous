@@ -13,7 +13,7 @@ on:
       - ".github/workflows/anime-ios.yml"
 
 permissions:
-  contents: write   # TEMP: lets the failure step save compiler errors to a branch
+  contents: read
 
 jobs:
   build:
@@ -58,16 +58,3 @@ jobs:
           name: Hikari-unsigned-ipa
           path: Hikari-unsigned.ipa
           if-no-files-found: error
-
-      - name: TEMP save compiler errors to a branch
-        if: failure()
-        run: |
-          mkdir -p /tmp/l
-          grep -n -E "error:|warning: unable|\*\* ARCHIVE" "$RUNNER_TEMP/xcodebuild.log" 2>/dev/null | head -60 > /tmp/l/errors.tail || true
-          tail -n 60 "$RUNNER_TEMP/xcodebuild.log" > /tmp/l/build.tail 2>/dev/null || true
-          git config user.name ci; git config user.email ci@example.com
-          git checkout --orphan ci-logs-anime
-          git rm -rf . >/dev/null 2>&1 || true
-          mkdir -p logs; cp /tmp/l/* logs/
-          git add logs; git commit -m "anime build logs" || true
-          git push -f origin ci-logs-anime
