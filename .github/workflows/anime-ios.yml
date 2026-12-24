@@ -1,0 +1,73 @@
+name: Hikari iOS (unsigned IPA)
+
+# Builds the Hikari anime app (folder anime/) into an unsigned IPA that you can
+# sign and install with KSign, Sideloadly or AltStore. Runs on pushes to the
+# anime-app branch and when started by hand.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [anime-app]
+    paths:
+      - "anime/**"
+      - ".github/workflows/anime-ios.yml"
+
+permissions:
+  contents: write   # TEMP: lets the failure step save compiler errors to a branch
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        working-directory: anime
+        run: xcodegen generate
+
+      - name: Archive without signing
+        working-directory: anime
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Hikari.xcodeproj -scheme Hikari \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Hikari.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package the unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$(find "$RUNNER_TEMP/Hikari.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)"
+          test -d "$APP"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Hikari-unsigned.ipa Payload
+          unzip -l Hikari-unsigned.ipa | grep -E "Payload/[^/]+\.app/" | head -3
+          ls -l Hikari-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hikari-unsigned-ipa
+          path: Hikari-unsigned.ipa
+          if-no-files-found: error
+
+      - name: TEMP save compiler errors to a branch
+        if: failure()
+        run: |
+          mkdir -p /tmp/l
+          grep -n -E "error:|warning: unable|\*\* ARCHIVE" "$RUNNER_TEMP/xcodebuild.log" 2>/dev/null | head -60 > /tmp/l/errors.tail || true
+          tail -n 60 "$RUNNER_TEMP/xcodebuild.log" > /tmp/l/build.tail 2>/dev/null || true
+          git config user.name ci; git config user.email ci@example.com
+          git checkout --orphan ci-logs-anime
+          git rm -rf . >/dev/null 2>&1 || true
+          mkdir -p logs; cp /tmp/l/* logs/
+          git add logs; git commit -m "anime build logs" || true
+          git push -f origin ci-logs-anime
